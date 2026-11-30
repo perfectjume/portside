@@ -1356,6 +1356,10 @@ mod tests {
         assert_eq!(get(&s, "VICTORY_JOIN_PARTS"), Some("16"));
         assert_eq!(get(&s, "VICTORY_JOIN_LISTS"), Some("192"));
         assert_eq!(get(&s, "VICTORY_AHEAD_GAP_KB"), Some("256"));
+        // Must stay 1: with 0 the constants go through copies that miss the title's late writes, and
+        // characters' meshes stretch for 1-2 frames (13-16 per 1000 frames at the cell window,
+        // 2026-11-30). Turning it off for fps needs the glitch test (fps-work\gate.ps1) to pass first.
+        assert_eq!(get(&s, "VICTORY_PORT_CONSTANTS"), Some("1"), "PORT_CONSTANTS=0 brings back the character glitches");
 
         let mut o = options();
         o.more = vec!["VICTORY_FAULT_UNLOCKED=0".to_owned(), "VICTORY_PASSES_HOT=350".to_owned()];
