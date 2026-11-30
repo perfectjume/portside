@@ -3229,6 +3229,18 @@ fn wc_no_back() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
 }
 
+/// Whether a copy whose shader writes [`wc_no_back`] leaves on the card sends only the
+/// dwords the title changes from then on (`VICTORY_WC_KEEP_STORES=1`; off by default), instead
+/// of whole pages that take back what shaders wrote in them. Mixed pages are the suspect of
+/// characters' clothes smearing black for one frame (their animated vertices, written by
+/// shaders, lost to a page the CPU wrote; more often the faster frames come). What it risks:
+/// the title writing a dword with the value it wrote before (a counter reset to 0) after a
+/// shader changed it is not sent.
+fn wc_keep_stores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_KEEP_STORES").is_some_and(|v| v == "1"))
+}
+
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
 /// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). With every copy
 /// left, the 4070 SUPER's cutscenes went near black (run xd-wcnoback,
@@ -4491,6 +4503,11 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(clamped, Ordering::Relaxed);
+            // `VICTORY_WC_KEEP_STORES=1`: from here on only the dwords the title changes go up,
+            // so a page the CPU writes no longer takes back what shaders wrote in it.
+            if wc_keep_stores() {
+                self.keep_stores();
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);

@@ -90,6 +90,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
+    // ...and from then on only the dwords the title changes go up in those copies: a page the
+    // CPU wrote no longer wipes what shaders wrote in it (characters' clothes smeared black for a
+    // frame, more often the faster frames came: 13-17 such frames in 40 s at ~43 fps -> 1-4,
+    // 2026-11-30). Risk: a dword the title writes again with the value it had before, after a
+    // shader changed it, does not go up (one whole-frame lighting flicker seen in 2,600 frames).
+    ("VICTORY_WC_KEEP_STORES", "1"),
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
     // Textures
