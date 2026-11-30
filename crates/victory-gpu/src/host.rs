@@ -5047,14 +5047,55 @@ enum Late {
     Signal(usize, u64),
 }
 
+/// Ranges of the [`Line`] (in order, joined) that the submitting thread
+/// looks at for every submission ([`Host::card_steps`], [`late_blocked`],
+/// what a submission's steps find in the air): a clone shares them instead
+/// of copying them under the lock the landing thread takes too, and a
+/// change copies them first only while such a clone is still held.
+#[derive(Clone, Default)]
+struct Shared(Option<std::sync::Arc<Vec<(usize, usize)>>>);
+
+impl Shared {
+    /// Nothing, until something is joined.
+    const NONE: Shared = Shared(None);
+
+    /// [`join_ranges`] with `more`.
+    fn join(&mut self, more: impl IntoIterator<Item = (usize, usize)>) {
+        match self.0.as_mut().and_then(std::sync::Arc::get_mut) {
+            Some(ranges) => join_ranges(ranges, more),
+            None => {
+                let mut ranges = self.to_vec();
+                join_ranges(&mut ranges, more);
+                self.0 = Some(std::sync::Arc::new(ranges));
+            }
+        }
+    }
+
+    /// Empty (a clone that is still held keeps what it had).
+    fn clear(&mut self) {
+        match self.0.as_mut().and_then(std::sync::Arc::get_mut) {
+            Some(ranges) => ranges.clear(),
+            None => self.0 = None,
+        }
+    }
+}
+
+impl std::ops::Deref for Shared {
+    type Target = [(usize, usize)];
+
+    fn deref(&self) -> &[(usize, usize)] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
 struct Line {
     line: Vec<Late>,
     /// The title memory the flights' shaders and texture readbacks may write
     /// (address, end), in order and joined.
-    written: Vec<(usize, usize)>,
+    written: Shared,
     /// Title-memory ranges read directly by in-flight `card_steps` lists via
     /// `in_place()` shadows (in order, joined), guarding against CPU WAR writes.
-    in_place_reads: Vec<(usize, usize)>,
+    in_place_reads: Shared,
     /// Host lists in the flights.
     lists: usize,
     /// The last values signalled on `[Direct, Compute]` host fences among flights.
@@ -5086,8 +5127,8 @@ unsafe impl Send for Line {}
 
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
-    written: Vec::new(),
-    in_place_reads: Vec::new(),
+    written: Shared::NONE,
+    in_place_reads: Shared::NONE,
     lists: 0,
     target: [0, 0],
     settling: false,
@@ -5171,10 +5212,10 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         if line.written.is_empty() && line.in_place_reads.is_empty() {
             return None;
         }
-        (line.written.clone(), card_steps::copies(&line), line.in_place_reads.clone())
+        (line.written.clone(), card_steps::copied_spans(&line, runs), line.in_place_reads.clone())
     };
     blocked_by(&written, runs, true)
-        .or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
+        .or_else(|| card_steps::copied_read(&card_steps::Copies::new(copies), runs).then_some(WHY_READ))
         .or_else(|| card_steps::war_blocked(&in_place_reads, runs).then_some(WHY_READ))
 }
 
@@ -5357,6 +5398,12 @@ const STEP_PLACED: u16 = 1 << 8;
 const STEP_PRELUDE_UPLOAD: u16 = 1 << 9;
 const STEP_WRITE: u16 = 1 << 10;
 const STEP_TEX_BACK: u16 = 1 << 11;
+/// `Deferred::backs` (read-backs into title memory): set with every one,
+/// cleared with them (a reset replaces `Deferred` and the kinds together),
+/// so what looks at the read-backs of the lists in the air
+/// (`card_steps::writers`, under the line's lock) skips the lists without
+/// any instead of locking each.
+const STEP_READ_BACK: u16 = 1 << 12;
 const STEP_ANY_COPY: u16 = STEP_COPY
     | STEP_FILL
     | STEP_REFRESH
@@ -8679,9 +8726,9 @@ impl Host {
                     }
                 }
             }
-            join_ranges(written, ranges);
+            written.join(ranges);
             if !reads.is_empty() {
-                join_ranges(in_place_reads, reads);
+                in_place_reads.join(reads);
             }
             *settling = false;
             // The landed lists are reset, retired objects buried, and what queues
@@ -8905,8 +8952,7 @@ impl Host {
         let most = {
             let mut line = line();
             let Line { line: items, written, in_place_reads, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
+            written.join(
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
@@ -8916,7 +8962,7 @@ impl Host {
             if let Some(own) = &sent.own
                 && !own.in_place_reads().is_empty()
             {
-                join_ranges(in_place_reads, own.in_place_reads().iter().copied());
+                in_place_reads.join(own.in_place_reads().iter().copied());
             }
             *flying += order.len();
             target[sent.engine as usize] = sent.fence;
@@ -9044,8 +9090,7 @@ impl Host {
         {
             let mut line = line();
             let Line { line: items, written, in_place_reads, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
+            written.join(
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
@@ -9055,7 +9100,7 @@ impl Host {
             if let Some(own) = &sent.own
                 && !own.in_place_reads().is_empty()
             {
-                join_ranges(in_place_reads, own.in_place_reads().iter().copied());
+                in_place_reads.join(own.in_place_reads().iter().copied());
             }
             *flying += 1;
             target[sent.engine as usize] = sent.fence;
@@ -9693,7 +9738,7 @@ impl Host {
                 // an in-place read that a CPU copy would overwrite) have landed.
                 relay_wait(why, |line| {
                     blocked_by(&line.written, runs, false).is_none()
-                        && !card_steps::copied_read(&card_steps::copies(line), runs)
+                        && !card_steps::copied_read(&card_steps::Copies::new(card_steps::copied_spans(line, runs)), runs)
                         && !card_steps::war_blocked(&line.in_place_reads, runs)
                 });
             } else {
@@ -13508,6 +13553,7 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+        self.note_step(STEP_READ_BACK);
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
