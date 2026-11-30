@@ -715,6 +715,104 @@ pub fn emit(
 thread_local! {
     /// [`emit`]'s second try: [`loops_wave`] off.
     static LOOPS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`take_wave_form`].
+    static WAVE_FORM: std::cell::RefCell<Option<WaveForm>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`keep_skips`] for the tests of one thread.
+    pub(crate) static KEEP_SKIPS_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_WAVE_KEEP_SKIPS=1`: a console wave64 compute program run as two host waves that
+/// translated in a form without its skips ([`ir::without_skips`]: every lane walks every
+/// region, its writes under guards, its loads too; as it is, with each host wave a wave of its
+/// own, or with wave-wide branches) gets the skips back whose regions need no lane but their
+/// own ([`lower::group_blocks`]: no shared memory, no group barrier, no exchange between the
+/// host waves, no wave operation over both). A host wave decides such a skip from its own
+/// lanes: the region's effect on a lane depends neither on the other host wave nor on the
+/// group, so leaving it to the lanes that enter it is the console's region (which the console
+/// skips when no lane of the wave is left: the sky, empty tiles). Tried once the form without
+/// skips translated, in the same way; where the lowering still wants every lane, the skips
+/// around those blocks are left out too, and if it does not translate, the form without skips
+/// is given as before. A program that took another form keeps it. Off by default (read once);
+/// part of the translation (`victory-gpu`'s shader cache keys on it).
+pub fn keep_skips() -> bool {
+    #[cfg(test)]
+    if let Some(on) = KEEP_SKIPS_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_KEEP_SKIPS").is_some_and(|v| v == "1"))
+}
+
+/// What [`emit`] made of a console wave64 compute program on a host of 32-lane waves that
+/// did not translate as it is (counted with `VICTORY_SHADER_CENSUS` set, [`take_wave_form`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WaveForm {
+    /// The form translated (as `VICTORY_WAVE_WHY` names it).
+    pub form: String,
+    /// The console program's skips (`s_cbranch_execz` past a region) and early-outs
+    /// (`s_cbranch_execz` to the end).
+    pub skips: u32,
+    pub outs: u32,
+    /// Those the form translated leaves out.
+    pub skips_cut: u32,
+    pub outs_cut: u32,
+    /// Of a form without every skip it could leave out ([`ir::without_skips`], also under local
+    /// waves or wave-wide branches): those it leaves out around regions that need no other
+    /// lane ([`keep_skips`] keeps them); of the form [`keep_skips`] made: those it kept.
+    pub skips_back: u32,
+    pub outs_back: u32,
+}
+
+/// The [`WaveForm`] of the program this thread's last [`emit`] translated, when it took another
+/// form than its own and `VICTORY_SHADER_CENSUS` is set.
+pub fn take_wave_form() -> Option<WaveForm> {
+    WAVE_FORM.take()
+}
+
+/// [`ir::without_skips`] with the skips [`keep_skips`] keeps.
+const KEPT: &str = "without skips, half-wave regions kept";
+/// [`ir::without_skips`] (`deep`) with the skips [`keep_skips`] keeps.
+const KEPT_DEEP: &str = "without skips, scalars followed, half-wave regions kept";
+
+/// The offsets of the blocks of `p` that need the other host wave or the group
+/// ([`lower::group_blocks`]).
+fn group_offsets(p: &ir::Program, st: &structure::Structured) -> std::collections::HashSet<usize> {
+    let group = lower::group_blocks(p, st);
+    p.blocks.iter().zip(group).filter(|(_, g)| *g).map(|(b, _)| b.offset).collect()
+}
+
+/// The [`WaveForm`] of `form`, the form `what` of `p`; `group`: [`group_offsets`] of `p`.
+fn wave_form(p: &ir::Program, form: &ir::Program, what: &str, group: &std::collections::HashSet<usize>) -> WaveForm {
+    let (outs, skips) = ir::execz_branches(p);
+    let (form_outs, form_skips) = ir::execz_branches(form);
+    let gone = |all: &[usize], left: &[usize]| all.iter().filter(|o| !left.contains(o)).count() as u32;
+    let mut w = WaveForm {
+        form: what.to_owned(),
+        skips: skips.len() as u32,
+        outs: outs.len() as u32,
+        skips_cut: gone(&skips, &form_skips),
+        outs_cut: gone(&outs, &form_outs),
+        ..WaveForm::default()
+    };
+    // (the forms without every skip, and those with the half-wave regions' skips kept)
+    if what.contains("without skips") && !what.contains("selective") {
+        let deep = what.contains("scalars followed");
+        let full = ir::without_skips(p, deep).unwrap_or_else(|| p.clone());
+        let kept = if what.contains("regions kept") {
+            form.clone()
+        } else {
+            ir::without_skips_but(p, deep, group).unwrap_or_else(|| p.clone())
+        };
+        let (full_outs, full_skips) = ir::execz_branches(&full);
+        let (kept_outs, kept_skips) = ir::execz_branches(&kept);
+        w.skips_back = gone(&kept_skips, &full_skips);
+        w.outs_back = gone(&kept_outs, &full_outs);
+    }
+    w
 }
 
 /// One try of [`emit`].
@@ -728,6 +826,7 @@ fn emit_once(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    WAVE_FORM.set(None);
     let original = emit_program(c, native, p, st, io, res);
     let orig_needs = lower::take_needs();
     // A console wave64 compute program on a host of 32-lane waves that
@@ -757,6 +856,17 @@ fn emit_once(
             Ok(Emitted::Done(shader, wave)) if wave != Some(64) => Some(shader),
             _ => None,
         };
+        // The blocks that need the other host wave or the group (for the skips
+        // `VICTORY_WAVE_KEEP_SKIPS` keeps, and for the census).
+        let group_cell = std::cell::OnceCell::new();
+        let group = || group_cell.get_or_init(|| group_offsets(p, st));
+        // (`VICTORY_SHADER_CENSUS`: the form given, [`take_wave_form`])
+        let note = |what: &str, form: &ir::Program| {
+            if census::enabled() {
+                WAVE_FORM.set(Some(wave_form(p, form, what, group())));
+            }
+        };
+        let keep = keep_skips();
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
@@ -823,6 +933,7 @@ fn emit_once(
             let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
             report("local waves (idiom)", &local);
             if let Some(shader) = take_done(local) {
+                note("local waves (idiom)", p);
                 return Ok(shader);
             }
         }
@@ -858,6 +969,7 @@ fn emit_once(
                             || *what == lower::LANE_MASK && !new_needs.is_empty())
                     || matches!(&again, Ok(e) if e.wave() == Some(64)) && !new_needs.is_empty();
                 if let Some(shader) = take_done(again) {
+                    note(label, &sp);
                     return Some(shader);
                 }
                 if !still_stuck || new_needs.is_empty() {
@@ -911,6 +1023,7 @@ fn emit_once(
                             || *what == lower::LANE_MASK && !new_needs.is_empty())
                     || matches!(&again, Ok(e) if e.wave() == Some(64)) && !new_needs.is_empty();
                 if let Some(shader) = take_done(again) {
+                    note(label, &sp);
                     return Some(shader);
                 }
                 if !still_stuck || new_needs.is_empty() {
@@ -937,31 +1050,73 @@ fn emit_once(
             ("without early-outs", form("without early-outs", ir::without_early_outs(p))),
             ("without skips", form("without skips", ir::without_skips(p, false))),
         ];
-        if let Some((p, st, io, res)) = &forms[0].1 {
-            let again = emit_program(c, native, p, st, io, res);
+        if let Some((fp, st, io, res)) = &forms[0].1 {
+            let again = emit_program(c, native, fp, st, io, res);
             report(forms[0].0, &again);
             if let Some(shader) = take_done(again) {
+                note(forms[0].0, fp);
                 return Ok(shader);
             }
         }
         if let Some(shader) = try_selective(false) {
             return Ok(shader);
         }
-        let mut wf_regressed_global: Option<HostShader> = None;
-        if let Some((p, st, io, res)) = &forms[1].1 {
+        // `VICTORY_WAVE_KEEP_SKIPS=1` ([`keep_skips`]): once a form without every skip
+        // (`full`) translated, the same form with the skips kept around the regions that need
+        // no other lane ([`group_offsets`]) is given instead if it translates too; where the
+        // lowering still wants every lane (it names the blocks), the skips around those are
+        // left out as well, a few times over. Only after `full`: a program that took another
+        // form keeps it.
+        let try_kept = |deep: bool, full: &ir::Program| -> Option<HostShader> {
+            if !keep {
+                return None;
+            }
+            let label = if deep { KEPT_DEEP } else { KEPT };
+            let mut offs = group().clone();
+            let mut last: Option<ir::Program> = None;
+            for _ in 0..8 {
+                // (`None`: no skip holds such a region, and `p` itself did not translate)
+                let kept = ir::without_skips_but(p, deep, &offs)?;
+                if *full == kept || last.as_ref().is_some_and(|l| *l == kept) {
+                    return None;
+                }
+                let (kp, kst, kio, kres) = form(label, Some(kept.clone()))?;
+                if kres.waterfall.compares.len() < wf_before {
+                    return None;
+                }
+                lower::take_needs();
+                let again = emit_program(c, native, &kp, &kst, &kio, &kres);
+                let needs = lower::take_needs();
+                report(label, &again);
+                if let Some(shader) = take_done(again) {
+                    note(label, &kp);
+                    return Some(shader);
+                }
+                let had = offs.len();
+                offs.extend(needs.iter().filter_map(|&b| kp.blocks.get(b)).map(|blk| blk.offset));
+                if offs.len() == had {
+                    return None;
+                }
+                last = Some(kept);
+            }
+            None
+        };
+        let mut wf_regressed_global: Option<(HostShader, Option<WaveForm>)> = None;
+        if let Some((fp, st, io, res)) = &forms[1].1 {
             let wf_after = res.waterfall.compares.len();
-            let again = emit_program(c, native, p, st, io, res);
+            let again = emit_program(c, native, fp, st, io, res);
             report(forms[1].0, &again);
             if let Some(shader) = take_done(again) {
+                note(forms[1].0, fp);
                 if wf_after >= wf_before {
-                    return Ok(shader);
+                    return Ok(try_kept(false, fp).unwrap_or(shader));
                 }
                 if why {
                     eprintln!(
                         "WAVE64-RETRY without skips deferred: waterfall regression ({wf_after} < {wf_before})"
                     );
                 }
-                wf_regressed_global = Some(shader);
+                wf_regressed_global = Some((shader, WAVE_FORM.take()));
             }
         }
         // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
@@ -1003,6 +1158,42 @@ fn emit_once(
             && c.part(FourCC::ACCC).is_some()
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
+        // `VICTORY_WAVE_KEEP_SKIPS=1`: once the form without skips translated with each host
+        // wave as a wave of its own, the same with the skips kept around the regions that need
+        // no other lane, if that translates too (and is the idiom where the form without skips
+        // was: `exact`); `any`: every mask and lane read per host wave
+        let kept_local = std::cell::OnceCell::new();
+        let local_kept = |name: &str, exact: bool, any: bool| -> Option<HostShader> {
+            if !keep || name != forms[1].0 {
+                return None;
+            }
+            let full = &forms[1].1.as_ref()?.0;
+            let (kp, kst, kio, kres) = kept_local
+                .get_or_init(|| {
+                    ir::without_skips_but(p, false, group())
+                        .filter(|k| k != full)
+                        .and_then(|k| form(KEPT, Some(k)))
+                })
+                .as_ref()?;
+            let kept_idiom = !any && idiom(kp, kst);
+            if exact && !kept_idiom {
+                return None;
+            }
+            let run = || emit_program(c, native, kp, kst, kio, kres);
+            let local = if any { lower::with_local_waves_any(run) } else { lower::with_local_waves(run) };
+            let how = if any {
+                "APPROXIMATE, any mask"
+            } else if kept_idiom {
+                "idiom"
+            } else {
+                "APPROXIMATE"
+            };
+            let what = format!("local waves ({how}), {KEPT}");
+            report(&what, &local);
+            let shader = take_done(local)?;
+            note(&what, kp);
+            Some(shader)
+        };
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -1019,25 +1210,28 @@ fn emit_once(
                     return Ok(shader);
                 }
                 let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
-                if let Some((p, st, io, res)) = &deep {
+                if let Some((dp, st, io, res)) = &deep {
                     let wf_after = res.waterfall.compares.len();
-                    let again = emit_program(c, native, p, st, io, res);
+                    let again = emit_program(c, native, dp, st, io, res);
                     report("without skips, scalars followed", &again);
                     if let Some(shader) = take_done(again) {
+                        note("without skips, scalars followed", dp);
                         if wf_after >= wf_before {
-                            return Ok(shader);
+                            return Ok(try_kept(true, dp).unwrap_or(shader));
                         }
                         if why {
                             eprintln!(
                                 "WAVE64-RETRY without skips, scalars followed deferred: waterfall regression ({wf_after} < {wf_before})"
                             );
                         }
+                        let noted = WAVE_FORM.take();
                         if wf_regressed_global.is_none() {
-                            wf_regressed_global = Some(shader);
+                            wf_regressed_global = Some((shader, noted));
                         }
                     }
                 }
-                if let Some(shader) = wf_regressed_global.take() {
+                if let Some((shader, noted)) = wf_regressed_global.take() {
+                    WAVE_FORM.set(noted);
                     return Ok(shader);
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
@@ -1045,16 +1239,40 @@ fn emit_once(
                 // ([`widen`]), at two group barriers per such branch.
                 if wide_on || driver_loop {
                     let bases = [
-                        deep.as_ref().map(|f| &f.0),
-                        forms[1].1.as_ref().map(|f| &f.0),
-                        forms[0].1.as_ref().map(|f| &f.0),
-                        Some(p),
+                        ("without skips, scalars followed", deep.as_ref().map(|f| &f.0)),
+                        (forms[1].0, forms[1].1.as_ref().map(|f| &f.0)),
+                        (forms[0].0, forms[0].1.as_ref().map(|f| &f.0)),
+                        ("as it is", Some(p)),
                     ];
-                    if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why, driver_loop, wide_on);
-                        report("wave-wide branches", &again);
+                    if let Some((name, base)) = bases.into_iter().find_map(|(n, b)| b.map(|b| (n, b))) {
+                        let what = format!("wave-wide branches, {name}");
+                        let again = widen(c, native, base, why, driver_loop, wide_on, &Default::default());
+                        report(&what, &again);
                         if let Some(shader) = take_done(again) {
-                            return Ok(shader);
+                            note(&what, base);
+                            // (`VICTORY_WAVE_KEEP_SKIPS=1`: the same on the form without skips that
+                            // keeps those around the regions that need no other lane, if that
+                            // translates too; none of those skips may be taken wave-wide, which
+                            // would put barriers where the form without them has none)
+                            let kept = || {
+                                let dp = &deep.as_ref().filter(|_| keep)?.0;
+                                let kp = ir::without_skips_but(p, true, group()).filter(|k| k != dp)?;
+                                let (deep_outs, deep_skips) = ir::execz_branches(dp);
+                                let (outs, skips) = ir::execz_branches(&kp);
+                                let restored: std::collections::HashSet<usize> = outs
+                                    .into_iter()
+                                    .chain(skips)
+                                    .filter(|o| !deep_outs.contains(o) && !deep_skips.contains(o))
+                                    .collect();
+                                let what = format!("wave-wide branches, {KEPT_DEEP}");
+                                let again = widen(c, native, &kp, why, driver_loop, wide_on, &restored);
+                                report(&what, &again);
+                                let shader = take_done(again)?;
+                                note(&what, &kp);
+                                Some(shader)
+                            };
+                            // (only where `base` is that form: `deep`, when there is one)
+                            return Ok(kept().unwrap_or(shader));
                         }
                     }
                 }
@@ -1066,13 +1284,15 @@ fn emit_once(
                 continue;
             }
             for (name, f) in &forms {
-                if let Some((p, st, io, res)) = f
-                    && idiom(p, st) == exact
+                if let Some((fp, st, io, res)) = f
+                    && idiom(fp, st) == exact
                 {
-                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                    report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
+                    let local = lower::with_local_waves(|| emit_program(c, native, fp, st, io, res));
+                    let what = format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" });
+                    report(&what, &local);
                     if let Some(shader) = take_done(local) {
-                        return Ok(shader);
+                        note(&what, fp);
+                        return Ok(local_kept(name, exact, false).unwrap_or(shader));
                     }
                 }
             }
@@ -1080,6 +1300,7 @@ fn emit_once(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE)", &local);
                 if let Some(shader) = take_done(local) {
+                    note("local waves (APPROXIMATE)", p);
                     return Ok(shader);
                 }
             }
@@ -1088,17 +1309,20 @@ fn emit_once(
             // Last: every mask and lane read per host wave.
             if !strict {
                 for (name, f) in &forms {
-                    if let Some((p, st, io, res)) = f {
-                        let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                        report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
+                    if let Some((fp, st, io, res)) = f {
+                        let local = lower::with_local_waves_any(|| emit_program(c, native, fp, st, io, res));
+                        let what = format!("local waves (APPROXIMATE, any mask), {name}");
+                        report(&what, &local);
                         if let Some(shader) = take_done(local) {
-                            return Ok(shader);
+                            note(&what, fp);
+                            return Ok(local_kept(name, false, true).unwrap_or(shader));
                         }
                     }
                 }
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if let Some(shader) = take_done(local) {
+                    note("local waves (APPROXIMATE, any mask)", p);
                     return Ok(shader);
                 }
             }
@@ -1113,7 +1337,7 @@ fn emit_once(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
+            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false, &Default::default());
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1162,6 +1386,8 @@ fn emit_once(
 /// waves, those decide differently and a group barrier inside such a branch would wait for
 /// threads that never come: the host waves of each console wave meet on their own there
 /// ([`lower::with_pair_meetings`]; whole console waves only), when `groups` allows it.
+/// `keep`: the offsets of blocks whose closing branch must not be widened (the skips
+/// [`keep_skips`] kept): one that would be stops the widening.
 fn widen(
     c: &Container,
     native: &NativeProgram,
@@ -1169,10 +1395,15 @@ fn widen(
     why: bool,
     active_loop_only: bool,
     groups: bool,
+    keep: &std::collections::HashSet<usize>,
 ) -> Result<Emitted, ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
+    };
+    const KEPT_SKIP: ShaderError = ShaderError::Unsupported {
+        offset: 0,
+        what: "a kept skip taken wave-wide",
     };
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
@@ -1240,6 +1471,12 @@ fn widen(
                 eprintln!("WAVE64-WIDE stopped with {} branches wave-wide: a branch around it cannot be", wide.len());
             }
             return r;
+        }
+        if let Some(&b) = more.iter().find(|&&b| keep.contains(&p.blocks[b].offset)) {
+            if why {
+                eprintln!("WAVE64-WIDE stopped: the kept skip at {:#x} would be taken wave-wide", p.blocks[b].offset);
+            }
+            return Err(KEPT_SKIP);
         }
         if active_loop_only {
             // Only a single backward branch on the SCC just set by

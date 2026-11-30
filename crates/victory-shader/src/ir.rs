@@ -874,6 +874,27 @@ pub(crate) fn without_skips_for(
     deep: bool,
     needed_offsets: Option<&HashSet<usize>>,
 ) -> Option<Program> {
+    without_skips_where(p, deep, needed_offsets, true)
+}
+
+/// [`without_skips`] that leaves in the skips whose regions hold no block with its offset in
+/// `group` (the blocks that need the other host wave of a console wave, or the group), and
+/// the early-outs from which no such block is reached: of the skips and early-outs
+/// [`without_skips`] leaves out, those around code each host wave can run alone. Never one
+/// more than [`without_skips`] (a waterfall's skip stays, `group` or not). `None` if nothing
+/// changes.
+pub(crate) fn without_skips_but(p: &Program, deep: bool, group: &HashSet<usize>) -> Option<Program> {
+    without_skips_where(p, deep, Some(group), false)
+}
+
+/// [`without_skips_for`]; `needed_waterfalls`: a waterfall loop's skip is left out when its
+/// block is in `needed_offsets` (else never).
+fn without_skips_where(
+    p: &Program,
+    deep: bool,
+    needed_offsets: Option<&HashSet<usize>>,
+    needed_waterfalls: bool,
+) -> Option<Program> {
     let n = p.blocks.len();
     let ends = |b: usize| {
         p.blocks[b].exit == Exit::End
@@ -1177,7 +1198,9 @@ pub(crate) fn without_skips_for(
         (0..n).any(|x| {
             inside[x]
                 && is_waterfall_self_loop(x)
-                && needed_offsets.is_none_or(|offs| !offs.contains(&p.blocks[x].offset))
+                && needed_offsets
+                    .filter(|_| needed_waterfalls)
+                    .is_none_or(|offs| !offs.contains(&p.blocks[x].offset))
         })
     };
     let mut blocks = p.blocks.clone();
@@ -1232,6 +1255,29 @@ pub(crate) fn without_skips_for(
     let mut prog = rename(blocks, p.wave64, p.vgprs);
     prog.early_out_offsets = early_out_offsets;
     Some(prog)
+}
+
+/// The `s_cbranch_execz` branches of `p`, by the offset of the block each closes: those to a
+/// block that only ends the program (early-outs), and the others (skips).
+pub(crate) fn execz_branches(p: &Program) -> (Vec<usize>, Vec<usize>) {
+    let ends = |b: usize| {
+        p.blocks[b].exit == Exit::End
+            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
+    };
+    let (mut outs, mut skips) = (Vec::new(), Vec::new());
+    for block in &p.blocks {
+        let Exit::Branch { taken, .. } = block.exit else {
+            continue;
+        };
+        if block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
+            if ends(taken) {
+                outs.push(block.offset);
+            } else {
+                skips.push(block.offset);
+            }
+        }
+    }
+    (outs, skips)
 }
 
 /// Placeholder before renaming.
@@ -2589,6 +2635,14 @@ mod tests {
             vec![0x2C],
             "explicitly requesting waterfall offset 0x10 removes 0x08 while leaving 0x2C intact"
         );
+
+        // `without_skips_but` never leaves out more than `without_skips`: the waterfall's skip
+        // stays even with its block among the group's (its `v_readfirstlane` is); the plain skip
+        // is left out only once its region holds such a block (0x30).
+        assert!(without_skips_but(&p, true, &need_wf).is_none());
+        let plain = HashSet::from([0x10usize, 0x30]);
+        let but = without_skips_but(&p, true, &plain).expect("removes the plain skip");
+        assert_eq!(skip_offsets(&but), vec![0x08]);
     }
 
     const fn s_cbranch_execz(simm16: i16) -> u32 {

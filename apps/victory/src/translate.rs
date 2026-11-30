@@ -697,6 +697,15 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
         line.push_str(&format!("\t{name}={n}"));
     }
+    // A console wave64 program that took another form on a host of 32-lane waves: which, and
+    // its skips (`s_cbranch_execz` past a region, and to the end) that form left out and that
+    // `VICTORY_WAVE_KEEP_SKIPS` keeps (or kept).
+    if let Some(w) = emit::take_wave_form() {
+        line.push_str(&format!(
+            "\twave_form={}\tskips={}\tskips_cut={}\tskips_back={}\touts={}\touts_cut={}\touts_back={}",
+            w.form, w.skips, w.skips_cut, w.skips_back, w.outs, w.outs_cut, w.outs_back
+        ));
+    }
     line.push('\n');
     let _ = lock(out).write_all(line.as_bytes());
 }
