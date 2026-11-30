@@ -44,6 +44,7 @@ pub(crate) fn counts() -> (u64, u64) {
 const CACHE_ENV_VARS: &[&str] = &[
     "VICTORY_WAVE_WIDE",
     "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_KEEP_SKIPS",
     "VICTORY_WAVE_OWN_BITS",
     "VICTORY_WAVE_LOCAL",
     "VICTORY_F16_NEAREST",
@@ -509,6 +510,14 @@ mod tests {
         ] {
             assert!(CACHE_ENV_VARS.contains(&key), "missing shader cache key {key}");
         }
+    }
+
+    #[test]
+    fn cache_key_hashes_the_kept_skips_switch() {
+        assert!(
+            CACHE_ENV_VARS.contains(&"VICTORY_WAVE_KEEP_SKIPS"),
+            "missing shader cache key VICTORY_WAVE_KEEP_SKIPS"
+        );
     }
 
     #[test]

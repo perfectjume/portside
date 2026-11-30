@@ -1856,3 +1856,200 @@ fn warp_aggregated_uniform_idxen_and_scalar_data_execute_exact_under_divergence(
         );
     }
 }
+
+/// `if (v0 < s0) { [v0 * 4] = 1 }` (a region no other lane is needed for: a store of its own
+/// lane's dword), then `if (v0 < s1) { region }`: a console wave64 program of 64 threads with
+/// 512 bytes of LDS.
+fn two_skips(region: &[u32]) -> NativeProgram {
+    let mut words = vec![
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0004, // s_cbranch_execz past the store
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0x7E02_0281, // v_mov_b32 v1, 1
+        0xE070_1000,
+        0x8002_0102, // buffer_store_dword v1, v2, s[8:11], 0 offen
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x7D88_0001, // v_cmp_gt_u32 vcc, s1, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | region.len() as u32, // s_cbranch_execz past the region
+    ];
+    words.extend_from_slice(region);
+    words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    let mut native = native(&words);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+/// Regions that need another lane than their own, or the group.
+const GROUP_REGIONS: [(&str, &[u32]); 4] = [
+    (
+        "an LDS write and a read of the other half's",
+        &[
+            0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+            0xD834_0000,
+            0x0000_0003, // ds_write_b32 v3, v0
+            0x3A0A_06FF,
+            0x0000_0080, // v_xor_b32 v5, 0x80, v3 (the dword of lane ^ 32)
+            0xD8D8_0000,
+            0x0400_0005, // ds_read_b32 v4, v5
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE070_1100,
+            0x8002_0403, // buffer_store_dword v4, v3, s[8:11], 0 offen offset:256
+        ],
+    ),
+    ("a group barrier", &[0xBF8A_0000 /* s_barrier */]),
+    (
+        "a lane read across the halves",
+        &[
+            0xD760_0014,
+            0x0001_0100, // v_readlane_b32 s20, v0, 0
+            0x7E06_0214, // v_mov_b32 v3, s20
+        ],
+    ),
+    (
+        "a lane mask read as a number",
+        &[
+            0xBE94_106A, // s_bcnt1_i32_b64 s20, vcc
+            0x7E06_0214, // v_mov_b32 v3, s20
+        ],
+    ),
+];
+
+/// `VICTORY_WAVE_KEEP_SKIPS`: of the skips the form without skips leaves out
+/// ([`ir::without_skips`]), the one around a region that needs no other lane comes back
+/// ([`ir::without_skips_but`] with [`super::group_offsets`]); the one around shared memory, a
+/// group barrier, a lane read across the two host waves or a mask read as a number stays out.
+#[test]
+fn a_skip_around_a_region_that_needs_no_other_lane_comes_back() {
+    for (what, region) in GROUP_REGIONS {
+        let native = two_skips(region);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let (outs, skips) = ir::execz_branches(&p);
+        assert!(outs.is_empty(), "{what}");
+        let [plain, group] = skips[..] else {
+            panic!("{what}: two skips, not {skips:?}");
+        };
+        let offsets = super::group_offsets(&p, &st);
+        let store = p.blocks.iter().find(|b| b.insts.iter().any(|i| i.name() == "buffer_store_dword")).expect("the store");
+        assert!(!offsets.contains(&store.offset), "{what}: the store's region needs no other lane");
+        for deep in [false, true] {
+            let full = ir::without_skips(&p, deep).expect("without skips");
+            assert!(ir::execz_branches(&full).1.is_empty(), "{what}: both skips left out");
+            let kept = ir::without_skips_but(&p, deep, &offsets).expect("a skip left out");
+            assert_eq!(
+                ir::execz_branches(&kept).1,
+                [plain],
+                "{what}: only the store's skip comes back, not {group:#x}'s"
+            );
+        }
+    }
+    // with a second region that needs no other lane either, nothing is left out
+    let native = two_skips(&[0x7E06_0280 /* v_mov_b32 v3, 0 */]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    assert!(ir::without_skips(&p, true).is_some());
+    assert!(ir::without_skips_but(&p, true, &super::group_offsets(&p, &st)).is_none());
+}
+
+/// The form with the store's skip kept translates as the one without it does on a host of
+/// 32-lane waves (the LDS write and read, in code every lane runs, keep their barrier), with
+/// the store's region behind the host's own branch instead of every lane walking it under
+/// guards; what both store is the console's. The program as it is does not fit waves of 32
+/// (its LDS write and read are behind a lane branch).
+#[test]
+fn the_kept_skip_translates_to_waves_of_32_with_fewer_guards() {
+    let native = two_skips(GROUP_REGIONS[0].1);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    // (guard selects are tagged only for the census: the selects, of which they are the difference)
+    let selects = super::census::KINDS.iter().position(|k| *k == "select").expect("kind");
+    let prepared = |p: &ir::Program| {
+        let st = structure::structure(p).expect("structure");
+        let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(p, &native).expect("io::raise");
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        lower::take_needs();
+        let prep = lower::prepare(&lower::Parts {
+            native: &native,
+            p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("prepare");
+        lower::TEST_HOST_WAVE.set(was);
+        lower::take_needs();
+        let guarded = prep.module().census().counts[selects];
+        let wave = prep.wave_size();
+        let l = prep.finish();
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            samplers: l.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            uses_resource_heap: l.uses_resource_heap,
+            root_indexed_views: res.root_indexed_views,
+        };
+        (wave, guarded, shader)
+    };
+    assert_eq!(prepared(&p).0, Some(64), "as it is, the program needs waves of 64");
+    let full = ir::without_skips(&p, false).expect("without skips");
+    let kept = ir::without_skips_but(&p, false, &super::group_offsets(&p, &st)).expect("kept");
+    let (full_wave, full_guards, full_shader) = prepared(&full);
+    let (kept_wave, kept_guards, kept_shader) = prepared(&kept);
+    assert_eq!((full_wave, kept_wave), (Some(32), Some(32)));
+    assert!(kept_guards < full_guards, "kept: {kept_guards} selects, without skips: {full_guards}");
+    for shader in [&full_shader, &kept_shader] {
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        }
+    }
+    // (dwords 0-63: the store's; 64-127: what each lane read of lane ^ 32's LDS write)
+    for below in [0u32, 1, 31, 32, 33, 64] {
+        for shader in [&full_shader, &kept_shader] {
+            let Some(out) = dispatched_words(shader, &[below, 64, 0, 0], 128) else {
+                return;
+            };
+            for lane in 0..64u32 {
+                assert_eq!(out[lane as usize], u32::from(lane < below), "{below} lanes below: lane {lane}");
+                assert_eq!(out[64 + lane as usize], lane ^ 32, "{below} lanes below: lane {lane}'s read");
+            }
+        }
+    }
+}
+
+/// Wave-wide branches on the form with the half-wave regions' skips kept: a kept skip the
+/// lowering would want taken wave-wide stops the widening (the form without that skip has no
+/// branch, and no barrier, there).
+#[test]
+fn a_kept_skip_is_never_taken_wave_wide() {
+    let native = program(0xBF88_0000);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let branch = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .expect("the branch");
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&bytes).unwrap();
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let free = super::widen(&c, &native, &p, false, false, false, &HashSet::new());
+    let kept = super::widen(&c, &native, &p, false, false, false, &HashSet::from([p.blocks[branch].offset]));
+    lower::TEST_HOST_WAVE.set(was);
+    assert!(matches!(&free, Ok(e) if e.wave() == Some(32)), "{:?}", free.err());
+    assert!(
+        matches!(&kept, Err(ShaderError::Unsupported { what, .. }) if *what == "a kept skip taken wave-wide"),
+        "{:?}",
+        kept.map(|e| e.wave())
+    );
+}

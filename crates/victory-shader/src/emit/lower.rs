@@ -1196,6 +1196,115 @@ pub(super) fn loop_branches(
     out
 }
 
+/// Per IR block of a console wave64 program run as two host waves: whether it holds code
+/// whose effect depends on the other host wave of its console wave or on the whole thread
+/// group, so that a per-lane branch must not take one host wave past it alone:
+/// - shared memory: any `ds_*` (LDS, GDS, swizzles, permutes), a buffer or flat load into LDS;
+/// - a group barrier (`s_barrier`);
+/// - a lane read, write or shuffle (`v_readlane`, `v_readfirstlane`, `v_writelane`,
+///   `v_permlane*`, DPP), `v_mbcnt` of a scalar mask, a whole-wave section ([`super::wave::sections`]);
+/// - a lane mask read as a number ([`reads_mask_as_data`]), with the block that writes the
+///   mask (its ballot, which the host waves exchange, is taken there), and a read of or a
+///   branch on SCC of a mask operation ("some lane of the wave", [`Structured::scc_some`]);
+/// - a guard or branch on a mask held as a number or a constant lane set
+///   ([`lane_constant_masks`]), through lane-mask joins.
+///
+/// A skip (`s_cbranch_execz` past a region when no lane is left for it) whose region holds
+/// none of these blocks needs no other lane than its own: each host wave running it alone,
+/// or not at all, as its lanes decide, is the console's region on those lanes
+/// ([`crate::ir::without_skips_but`] with these blocks leaves it in).
+pub(super) fn group_blocks(p: &Program, st: &Structured) -> Vec<bool> {
+    let n = p.blocks.len();
+    let mut group = vec![false; n];
+    // where each value is written
+    let mut def: HashMap<Value, usize> = HashMap::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for phi in &blk.phis {
+            def.insert(phi.value, b);
+        }
+        for inst in &blk.insts {
+            for w in &inst.writes {
+                def.insert(w.1, b);
+            }
+        }
+    }
+    // lane-mask joins that bring a number or a constant lane set (a fixpoint over the joins)
+    let mut odd: HashSet<Value> = HashSet::new();
+    let atoms_odd = |g: Bool, odd: &HashSet<Value>| {
+        st.bools.support(g).iter().any(|a| match a {
+            Atom::Opaque(_) | Atom::Constant(_) => true,
+            Atom::Phi(id) => odd.contains(id),
+            _ => false,
+        })
+    };
+    loop {
+        let more: Vec<Value> = st
+            .phi_masks
+            .iter()
+            .filter(|(id, edges)| !odd.contains(id) && edges.iter().any(|&g| atoms_odd(g, &odd)))
+            .map(|(&id, _)| id)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        odd.extend(more);
+    }
+    let some_lane = |g: Bool| {
+        st.bools
+            .support(g)
+            .iter()
+            .any(|a| matches!(a, Atom::Uniform(v) if st.scc_some.contains_key(v)))
+    };
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if let Some(LaneExit::Branch { when, .. }) = st.exits.get(b)
+            && (atoms_odd(*when, &odd) || some_lane(*when))
+        {
+            group[b] = true;
+        }
+        if st.guards.get(b).is_some_and(|gs| gs.iter().flatten().any(|&g| atoms_odd(g, &odd))) {
+            group[b] = true;
+        }
+        if !super::wave::sections(p, b).is_empty() {
+            group[b] = true;
+        }
+        for inst in &blk.insts {
+            let name = inst.name();
+            let crosses = match &inst.fields {
+                Fields::Ds { .. } => true,
+                Fields::Buffer { lds, .. } | Fields::Flat { lds, .. } => *lds,
+                Fields::Sopp { .. } => name.starts_with("s_barrier"),
+                Fields::Valu(v) => {
+                    v.dpp.is_some()
+                        || name.starts_with("v_readlane")
+                        || name.starts_with("v_readfirstlane")
+                        || name.starts_with("v_writelane")
+                        || name.starts_with("v_permlane")
+                        || name.starts_with("v_mbcnt")
+                            && matches!(v.src.first(), Some(Operand::Scalar { .. }))
+                }
+                _ => false,
+            };
+            let some = inst.reads.iter().any(|r| st.scc_some.contains_key(&r.1));
+            if crosses || some {
+                group[b] = true;
+            }
+            if some || reads_mask_as_data(st, inst) {
+                group[b] = true;
+                // (the mask's ballot, or the mask operation behind SCC, is taken where it is written)
+                for r in &inst.reads {
+                    let lo = st.highs.get(&r.1).copied().unwrap_or(r.1);
+                    if (st.masks.contains_key(&lo) || st.scc_some.contains_key(&r.1))
+                        && let Some(&d) = def.get(&lo)
+                    {
+                        group[d] = true;
+                    }
+                }
+            }
+        }
+    }
+    group
+}
+
 /// Whether accesses outside a program's own shared memory are done as the console does them
 /// (reads give 0, writes are dropped; `VICTORY_LDS_BOUNDS=0`: taken as inside, as before).
 fn lds_bounds() -> bool {
