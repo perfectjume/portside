@@ -1351,6 +1351,206 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
+    /// The bytes [`crate::host::CARD_COMPARE`] hashes of piece `piece` of a
+    /// copy that starts `skew` bytes into its piece 0 and is `size` bytes
+    /// long (a multiple of 16).
+    fn hashed_of(skew: usize, size: usize, piece: usize) -> std::ops::Range<usize> {
+        const PIECE: usize = 64 << 10;
+        let lo = (piece * PIECE).saturating_sub(skew) & !15;
+        let hi = ((piece + 1) * PIECE - skew).min(size).next_multiple_of(16);
+        lo..hi.max(lo)
+    }
+
+    /// The compare with 16 or 32 loads at once (`VICTORY_CARD_HASH_LOADS`)
+    /// hashes as with 8, bit for bit: each piece's stored hash (all 128
+    /// bits) and the 31 of it beside its flag, for whole pieces, a copy
+    /// that starts inside its first piece, and one whose end cuts its last
+    /// piece short.
+    #[test]
+    fn warp_card_compare_wide_loads_hash_as_before() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const PIECE: usize = 64 << 10;
+        let size = 4 * PIECE;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, hashes_ptr, hashes_gpu) = warp.shared_buffer(16 * 8);
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let content: Vec<u8> = (0..size).map(|i| (i * 131 + i / 977 + (i >> 11) * 7) as u8).collect();
+        // SAFETY: the mapping holds `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        // (skew, size): whole pieces; starting 0x1230 into piece 0 (five
+        // pieces); and ending 5008 bytes into its fourth.
+        let cases = [(0usize, size), (0x1230, size), (0x1230, 3 * PIECE + 5008)];
+        let mut first: Vec<Vec<[u32; 4]>> = Vec::new();
+        for loads in [8u32, 16, 32] {
+            let source = crate::host::card_compare_source(crate::host::CARD_COMPARE, loads);
+            let compare = compile_cs(&warp.device, &source).expect("the wide compare must compile on WARP");
+            for (case, &(skew, len)) in cases.iter().enumerate() {
+                let pieces = (len + skew).div_ceil(PIECE) as u32;
+                let pass = |warp: &mut WarpHarness, mode: u32| {
+                    // SAFETY: our open list, live buffers, the compare's own
+                    // root signature; the mappings hold what is read and written.
+                    unsafe {
+                        for p in 0..8 {
+                            differs_ptr.cast::<u32>().add(p).write_volatile(7);
+                        }
+                        warp.list.SetComputeRootSignature(&compare.root);
+                        warp.list.SetPipelineState(&compare.pso);
+                        let constants = [0u32, skew as u32, len as u32, pieces, 0, mode];
+                        warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                        warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                        warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                        warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                        warp.list.Dispatch(pieces, 1, 1);
+                    }
+                    warp.submit_and_wait();
+                };
+                pass(&mut warp, 0);
+                let stored: Vec<[u32; 4]> = (0..pieces as usize)
+                    // SAFETY: inside the mapping, which the card has written.
+                    .map(|p| std::array::from_fn(|i| unsafe { hashes_ptr.cast::<u32>().add(p * 4 + i).read_volatile() }))
+                    .collect();
+                pass(&mut warp, 1);
+                for p in 0..pieces as usize {
+                    // SAFETY: inside the mapping, which the card has written.
+                    let d = unsafe { differs_ptr.cast::<u32>().add(p).read_volatile() };
+                    assert_eq!(d & 1, 0, "{loads} loads, case {case}, piece {p}: the bytes are as hashed");
+                    let bytes = &content[hashed_of(skew, len, p)];
+                    assert_eq!(d >> 1, crate::host::piece_hash(bytes), "{loads} loads, case {case}, piece {p}");
+                }
+                if loads == 8 {
+                    first.push(stored);
+                } else {
+                    assert_eq!(stored, first[case], "{loads} loads, case {case}: the stored hashes are those of 8");
+                }
+            }
+        }
+    }
+
+    /// The batched compare (`CARD_BATCH_COMPARE`) stores each piece's flag
+    /// and hash straight into PC memory the CPU maps, as the host has it
+    /// with `VICTORY_CARD_RESULTS_MAPPED` (no copy behind the compare), with
+    /// 8, 16 or 32 loads at once: after a hash pass nothing is flagged; a
+    /// byte changed flags its piece alone, beside the hash of its bytes now;
+    /// told 2 the compare after that flags nothing.
+    #[test]
+    fn warp_card_batch_compare_stores_results_in_mapped_memory() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 3;
+        const DESCS: u32 = 8192;
+        let size = PIECE * PIECES as usize;
+        let (now, now_ptr, _) = warp.shared_buffer(size as u64);
+        let (hashes, _, _) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_items, items_ptr, items_gpu) = warp.shared_buffer(16 * 64);
+        // The results: PC memory, mapped, written by the compare alone.
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(4 * 64);
+        let content: Vec<u8> = (0..size).map(|i| (i * 29 + i / 313) as u8).collect();
+        // SAFETY: descriptor heap and views of our own buffers, in bounds.
+        let (heap, srv_table, uav_table) = unsafe {
+            let heap: ID3D12DescriptorHeap = warp
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2 * DESCS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let step = warp.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let gpu = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+            warp.device.CreateShaderResourceView(
+                &now,
+                Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: (size / 4) as u32,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                }),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu },
+            );
+            warp.device.CreateUnorderedAccessView(
+                &hashes,
+                None::<&ID3D12Resource>,
+                Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: 4 * PIECES,
+                            StructureByteStride: 0,
+                            CounterOffsetInBytes: 0,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        },
+                    },
+                }),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + DESCS as usize * step },
+            );
+            let srv_table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu };
+            let uav_table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu + u64::from(DESCS) * step as u64 };
+            (heap, srv_table, uav_table)
+        };
+        for loads in [8u32, 16, 32] {
+            let source = crate::host::card_compare_source(crate::host::CARD_BATCH_COMPARE, loads);
+            let compare = compile_cs(&warp.device, &source).expect("the batched compare must compile on WARP");
+            // SAFETY: the mapping holds `size` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+            // One pass over the pieces, results from dword 5 on (as a plan's
+            // place in the ring); what it left there (7s where it stored nothing).
+            let run = |warp: &mut WarpHarness, mode: u32| -> [u32; PIECES as usize] {
+                // SAFETY: our open list, live buffers and heap, the compare's
+                // own root signature; the mappings hold what is read and written.
+                unsafe {
+                    for p in 0..PIECES {
+                        let item = crate::host::pack_card_batch_item(p, 0, 0, size as u32, 5 + p, mode);
+                        items_ptr.cast::<[u32; 4]>().add(p as usize).write_volatile(item);
+                        differs_ptr.cast::<u32>().add(5 + p as usize).write_volatile(7);
+                    }
+                    warp.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    warp.list.SetComputeRootSignature(&compare.root);
+                    warp.list.SetPipelineState(&compare.pso);
+                    let base = 0u32;
+                    warp.list.SetComputeRoot32BitConstants(0, 1, (&raw const base).cast(), 0);
+                    warp.list.SetComputeRootShaderResourceView(1, items_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(2, differs_gpu);
+                    warp.list.SetComputeRootDescriptorTable(3, srv_table);
+                    warp.list.SetComputeRootDescriptorTable(4, uav_table);
+                    warp.list.Dispatch(PIECES, 1, 1);
+                }
+                warp.submit_and_wait();
+                // SAFETY: inside the mapping, which the card has written.
+                let found: [u32; PIECES as usize] = std::array::from_fn(|p| unsafe { differs_ptr.cast::<u32>().add(5 + p).read_volatile() });
+                if mode != 0 {
+                    for (p, d) in found.iter().enumerate() {
+                        // SAFETY: inside the mapping, which the card has read.
+                        let bytes = unsafe { std::slice::from_raw_parts(now_ptr.add(p * PIECE).cast_const(), PIECE) };
+                        assert_eq!(d >> 1, crate::host::piece_hash(bytes), "{loads} loads, piece {p}");
+                    }
+                }
+                found.map(|d| if mode == 0 { d } else { d & 1 })
+            };
+            assert_eq!(run(&mut warp, 0), [7; PIECES as usize], "{loads} loads: a hash pass stores no result");
+            assert_eq!(run(&mut warp, 2), [0, 0, 0], "{loads} loads");
+            let at = 2 * PIECE + 4321;
+            // SAFETY: inside the mapping.
+            unsafe { now_ptr.add(at).write_volatile(content[at] ^ 0x10) };
+            assert_eq!(run(&mut warp, 2), [0, 0, 1], "{loads} loads: the changed piece alone");
+            assert_eq!(run(&mut warp, 2), [0, 0, 0], "{loads} loads: told 2, the new hash was stored");
+        }
+    }
+
     /// What the passes over copies in the card's memory cost on the card
     /// (ignored: a measurement): rounds of a few passes of some pieces and a
     /// wait, as a frame has them. `VICTORY_BENCH_CS=<file>` times another
