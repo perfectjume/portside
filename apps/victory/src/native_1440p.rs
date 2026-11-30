@@ -162,6 +162,105 @@ pub(super) fn prepare_1080p(image: &mut PreparedImage, hd_ui: bool) -> Result<(u
     prepare_output(image, (WIDTH_1080, HEIGHT_1080), (WIDTH_1080, HEIGHT_1080), hd_ui)
 }
 
+/// The title lays out an interface tree against a "screen": its UI canvas
+/// (`0x1492d7924`, the display's size: 1920x1080 here), or, for a tree whose
+/// layout data gives it a fixed size of its own, a screen of that size
+/// (vtable `0x1461a8ef0`, made by `0x145774470` at the tree root's +0x1f0).
+/// Its layout scale is `min(w/3840, h/2160)` of that screen (`0x1405c61a0`).
+/// The Series X menus and HUD (title prompts, the pause menu's right column,
+/// Settings, prompts) have a fixed 2560x1440: 2/3 at every output, so at 1080p
+/// they keep their 1440p pixel size while the canvas's own trees (the pause
+/// menu's left list) get 1/2. The fixed size is read in one place
+/// (`0x1457743e0`), which gives it to that screen and to the tree's own size.
+const FIXED_SIZE_LOADS: u32 = 0x0577_43f7;
+/// `vmovss xmm1, [rdi]; vmovss xmm0, [rdi+4]`: the fixed width and height.
+const STOCK_FIXED_SIZE_LOADS: [u8; 9] = [0xc5, 0xfa, 0x10, 0x0f, 0xc5, 0xfa, 0x10, 0x47, 0x04];
+/// The UI canvas height (`0x141de4030` sets it: the display's, without a UI plane).
+const CANVAS_HEIGHT: u32 = 0x092d_7928;
+/// `.text`'s raw data runs 154 bytes (int3 padding) past its virtual size; the
+/// fit is placed there and the virtual size raised to the raw size.
+const TEXT_RVA: u32 = 0x1000;
+const TEXT_VIRTUAL_SIZE: u32 = 0x05f3_f966;
+const TEXT_CAVE: u32 = 0x05f4_0970;
+
+/// The fit, called in place of the two loads: the same loads, then, when the
+/// fixed height is above the canvas's (and the canvas is known), width and
+/// height scaled by canvas/height. Leaves ecx, xmm2, xmm3 and the flags
+/// changed, all dead at the call site (a call precedes it, rcx is loaded
+/// before its next use, xmm2 is zeroed right after); rax, which the caller
+/// returns when there is no fixed size, is kept.
+fn fit_code(cave: u32) -> Vec<u8> {
+    let mut code = vec![
+        0xc5, 0xfa, 0x10, 0x0f, //       vmovss    xmm1, [rdi]       ; width
+        0xc5, 0xfa, 0x10, 0x47, 0x04, // vmovss    xmm0, [rdi+4]     ; height
+        0x8b, 0x0d, 0, 0, 0, 0, //       mov       ecx, [rip+canvas height]
+        0x85, 0xc9, //                   test      ecx, ecx
+        0x7e, 0x16, //                   jle       done
+        0xc5, 0xea, 0x2a, 0xd1, //       vcvtsi2ss xmm2, xmm2, ecx
+        0xc5, 0xf8, 0x2e, 0xc2, //       vucomiss  xmm0, xmm2
+        0x76, 0x0c, //                   jbe       done              ; fits (or NaN)
+        0xc5, 0xea, 0x5e, 0xd8, //       vdivss    xmm3, xmm2, xmm0  ; canvas / height
+        0xc5, 0xf2, 0x59, 0xcb, //       vmulss    xmm1, xmm1, xmm3
+        0xc5, 0xf8, 0x28, 0xc2, //       vmovaps   xmm0, xmm2
+        0xc3, //                         done: ret
+    ];
+    let displacement = CANVAS_HEIGHT as i32 - (cave as i32 + 15);
+    code[11..15].copy_from_slice(&displacement.to_le_bytes());
+    code
+}
+
+/// Patches `image` so that interface trees with a fixed size larger than the
+/// output (at 1080p: the 2560x1440 menus and HUD) are laid out at the canvas's
+/// size, as the canvas's own trees are (`VICTORY_1080P_UI_SCALE=1`). Fixed sizes
+/// that fit (screens drawn into textures, the phone's) are left alone. Every
+/// field is checked first; nothing is written if one differs.
+pub(super) fn prepare_ui_fit(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the interface fit is only known for the retail build {RETAIL_BUILD}"
+    );
+    let text = image.info.sections.first().context("no sections")?.clone();
+    ensure!(
+        text.rva == TEXT_RVA && text.virtual_size == TEXT_VIRTUAL_SIZE,
+        "unexpected .text section"
+    );
+    let code = fit_code(TEXT_CAVE);
+    let cave_delta = (TEXT_CAVE - TEXT_RVA) as usize;
+    ensure!(
+        TEXT_CAVE >= TEXT_RVA + TEXT_VIRTUAL_SIZE && cave_delta + code.len() <= text.file_size as usize,
+        "the fit's place is not in .text's padding"
+    );
+    let cave = text.file_offset as usize + cave_delta;
+    ensure!(
+        image.bytes.get(cave..cave + code.len()).is_some_and(|b| b.iter().all(|&x| x == 0xcc)),
+        "unexpected bytes in .text's padding"
+    );
+    // The section header's VirtualSize (+8), VirtualAddress (+12), SizeOfRawData (+16).
+    let u32_at = |bytes: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    let bytes = image.bytes.as_slice();
+    let pe = u32_at(bytes, 0x3c).context("no PE header")? as usize;
+    let optional =
+        u16::from_le_bytes(bytes.get(pe + 20..pe + 22).context("no COFF header")?.try_into()?) as usize;
+    let header = pe + 24 + optional;
+    ensure!(
+        bytes.get(header..header + 8) == Some(&b".text\0\0\0"[..])
+            && u32_at(bytes, header + 8) == Some(TEXT_VIRTUAL_SIZE)
+            && u32_at(bytes, header + 12) == Some(TEXT_RVA)
+            && u32_at(bytes, header + 16) == Some(text.file_size),
+        "unexpected .text section header"
+    );
+    ensure!(*field::<9>(image, FIXED_SIZE_LOADS)? == STOCK_FIXED_SIZE_LOADS, "unexpected fixed layout size loads");
+
+    image.bytes[cave..cave + code.len()].copy_from_slice(&code);
+    image.bytes[header + 8..header + 12].copy_from_slice(&text.file_size.to_le_bytes());
+    let call = (TEXT_CAVE as i32 - (FIXED_SIZE_LOADS as i32 + 5)).to_le_bytes();
+    // `call fit` and a 4-byte nop.
+    *field::<9>(image, FIXED_SIZE_LOADS)? = [0xe8, call[0], call[1], call[2], call[3], 0x0f, 0x1f, 0x40, 0x00];
+    Ok(())
+}
+
 /// The title's renderer selection: `mov eax, 6; cmovne eax, ecx` (the
 /// title's own temporal pass, or on Series S with the upscaler there the
 /// FidelityFX path, 7).
@@ -283,6 +382,46 @@ mod tests {
             // Patched once, the image is no longer the stock one: refused.
             assert!(prepare_1080p(&mut image, hd_ui).is_err());
         }
+    }
+
+    /// The fit starts with the two loads it replaces, both its short jumps
+    /// land on its `ret`, and its load of the canvas height reaches
+    /// `CANVAS_HEIGHT` from where it is placed.
+    #[test]
+    fn fit_code_jumps_to_its_end_and_reads_the_canvas_height() {
+        let code = fit_code(TEXT_CAVE);
+        assert_eq!(code.len(), 42);
+        assert_eq!(code[..9], STOCK_FIXED_SIZE_LOADS);
+        assert_eq!(code[41], 0xc3);
+        for at in [17, 27] {
+            assert!(matches!(code[at], 0x7e | 0x76), "short jump at {at}");
+            assert_eq!(at + 2 + code[at + 1] as usize, 41);
+        }
+        assert_eq!(code[9..11], [0x8b, 0x0d]);
+        let disp = i32::from_le_bytes(code[11..15].try_into().unwrap());
+        assert_eq!((TEXT_CAVE + 15).wrapping_add_signed(disp), CANVAS_HEIGHT);
+    }
+
+    /// With the retail executable (as above): after the 1080p patch, the fixed
+    /// size loads call the fit, placed in `.text`'s padding.
+    #[test]
+    fn fits_the_retail_image_interface() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        prepare_1080p(&mut image, true).unwrap();
+        prepare_ui_fit(&mut image).unwrap();
+        let site = *field::<9>(&mut image, FIXED_SIZE_LOADS).unwrap();
+        assert_eq!(site[0], 0xe8);
+        let rel = i32::from_le_bytes(site[1..5].try_into().unwrap());
+        assert_eq!((FIXED_SIZE_LOADS + 5).wrapping_add_signed(rel), TEXT_CAVE);
+        let text = image.info.sections[0].clone();
+        let cave = (text.file_offset + TEXT_CAVE - TEXT_RVA) as usize;
+        assert_eq!(image.bytes[cave..cave + 42], fit_code(TEXT_CAVE)[..]);
+        // Patched once: refused.
+        assert!(prepare_ui_fit(&mut image).is_err());
     }
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`
