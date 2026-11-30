@@ -2191,7 +2191,27 @@ pub(super) fn present(
     let asked = PRESENTS_ASKED.fetch_add(1, Relaxed) + 1;
     if let Some(lag) = present_gpu_lag() {
         wait_card_behind(asked, lag);
+    } else if present_gpu_sync() {
+        // The frame's own present: nothing of the next frame is made while the card runs this one.
+        wait_card_behind(asked, 0);
     }
+}
+
+/// `VICTORY_PRESENT_GPU_SYNC=1` (F1: CHARACTER GLITCH FIX; off by default): the title's present
+/// returns only once the card has run everything sent up to and including this present (at most
+/// 200 ms), so the title records no frame while the card runs the one before. Removes characters'
+/// one-frame dark blocks and stretched parts that come from frames overlapping on the card (Jason's
+/// house: 25-38 per 1000 frames -> 0 in 5 of 5 runs, 2026-12-01) at about a third of the frame rate
+/// there (~30 -> ~20 fps). `VICTORY_PRESENT_GPU_LAG`, when set, comes first.
+fn present_gpu_sync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PRESENT_GPU_SYNC").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("presents wait until the card has run their own frame (VICTORY_PRESENT_GPU_SYNC=1)");
+        }
+        on
+    })
 }
 
 /// `VICTORY_PRESENT_GPU_LAG=<k>`: the title's present of frame `n` returns only once the card
