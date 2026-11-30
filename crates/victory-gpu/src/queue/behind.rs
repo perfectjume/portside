@@ -43,6 +43,11 @@
 //! The line is bounded: a present returns when the one before it was shown
 //! ([`frames_most`]), and a submission when at most [`runs_most`] are in the
 //! line.
+//!
+//! While nothing in the line is free to run, our thread may work ahead on
+//! what does not depend on the next submission ([`Work::idle`]): with
+//! `VICTORY_SUBMIT_EARLY` it asks the write watch about the memory the
+//! submissions' askings found written lately (`crate::watch::idle_every`).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -158,6 +163,59 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// How often, while nothing in the line is free to run, [`Work::idle`]
+    /// is done (`None`: never).
+    fn idle_every() -> Option<Duration> {
+        None
+    }
+    /// Work ahead that does not depend on what comes into the line next,
+    /// done on our thread between entries (never during one): it ends soon
+    /// after `stop` says that something came.
+    fn idle(_stop: &dyn Fn() -> bool) {}
+}
+
+/// While nothing in the line is free to run: when [`Work::idle`] was last
+/// done, and an entry.
+struct Ahead {
+    every: Option<Duration>,
+    round: Instant,
+    done: Instant,
+}
+
+/// No rounds of [`Work::idle`] longer than this after an entry was done
+/// (the title stopped submitting).
+const AHEAD_FOR: Duration = Duration::from_millis(100);
+
+impl Ahead {
+    fn new(every: Option<Duration>) -> Self {
+        let now = Instant::now();
+        Ahead { every, round: now, done: now }
+    }
+
+    /// The time between rounds, if one may be done now.
+    fn every(&self) -> Option<Duration> {
+        self.every.filter(|_| self.done.elapsed() < AHEAD_FOR)
+    }
+
+    /// Whether a round is due: as long since the last one, and since an
+    /// entry was done (not between the parts of a frame being sent).
+    fn due(&self) -> bool {
+        self.every().is_some_and(|every| self.round.elapsed().min(self.done.elapsed()) >= every)
+    }
+
+    /// How long to wait for something to come before a round is due (`None`:
+    /// for good).
+    fn wait(&self) -> Option<Duration> {
+        let every = self.every()?;
+        let since = self.round.elapsed().min(self.done.elapsed());
+        Some(every.saturating_sub(since).max(Duration::from_micros(100)))
+    }
+
+    fn entry_done(&mut self) {
+        if self.every.is_some() {
+            self.done = Instant::now();
+        }
+    }
 }
 
 struct Entry<W> {
@@ -463,6 +521,7 @@ impl<W: Work> Lane<W> {
         let mut poll_step: usize = 0;
         let mut extern_spin_until: Option<Instant> = None;
         let mut last_next: u64 = 0;
+        let mut ahead = Ahead::new(W::idle_every());
         loop {
             let (asked, limit, served_before) = {
                 let mut state = self.lock();
@@ -479,6 +538,13 @@ impl<W: Work> Lane<W> {
                     if state.items.is_empty() {
                         poll_step = 0;
                         extern_spin_until = None;
+                        // Nothing to prepare: work ahead, until something comes.
+                        if ahead.due() {
+                            drop(state);
+                            self.idle_round(asked, &mut ahead);
+                            state = self.lock();
+                            continue;
+                        }
                         // Dekker handshake: publish `waiting = true` before
                         // re-checking `asked` so concurrent `wake()` never misses.
                         self.waiting.store(true, SeqCst);
@@ -487,7 +553,10 @@ impl<W: Work> Lane<W> {
                             self.waiting.store(false, Relaxed);
                             break (asked, state.next, state.served);
                         }
-                        state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        state = match ahead.wait() {
+                            Some(timeout) => self.work.wait_timeout(state, timeout).unwrap_or_else(|e| e.into_inner()).0,
+                            None => self.work.wait(state).unwrap_or_else(|e| e.into_inner()),
+                        };
                         self.waiting.store(false, Relaxed);
                         continue;
                     }
@@ -522,6 +591,16 @@ impl<W: Work> Lane<W> {
                         poll_step = 2;
                     }
 
+                    // What the heads stand at is told (`wake`), not only
+                    // written in memory, which is looked at quickly
+                    // (`polled_extern`): work ahead meanwhile.
+                    if !scratch.polled_extern && ahead.due() {
+                        drop(state);
+                        self.idle_round(asked, &mut ahead);
+                        state = self.lock();
+                        continue;
+                    }
+
                     // Dekker handshake: publish `waiting = true` before
                     // re-checking `asked` so concurrent `wake()` never misses.
                     self.waiting.store(true, SeqCst);
@@ -553,6 +632,7 @@ impl<W: Work> Lane<W> {
             if progressed {
                 poll_step = 0;
                 extern_spin_until = None;
+                ahead.entry_done();
             }
             if progressed || asked > served_before {
                 let notify = {
@@ -565,6 +645,14 @@ impl<W: Work> Lane<W> {
                 }
             }
         }
+    }
+
+    /// A round of [`Work::idle`] with the line as it was when `asked` was
+    /// read (nothing free to run, everything asked for looked at): it stops
+    /// once anything is asked for again (an entry put in, a wake, a drain).
+    fn idle_round(&self, asked: u64, ahead: &mut Ahead) {
+        W::idle(&|| self.asked.load(SeqCst) != asked);
+        ahead.round = Instant::now();
     }
 
     /// Does what is free to run of the entries before number `limit`.
@@ -1500,6 +1588,27 @@ impl Work for Job {
         crate::heap_marks::set_mark(mark);
     }
 
+    /// `VICTORY_SUBMIT_EARLY` (`crate::watch::idle_every`, where it is read).
+    fn idle_every() -> Option<Duration> {
+        crate::watch::idle_every()
+    }
+
+    /// The write watch asked ahead: what the title wrote since the
+    /// submissions' last askings is in the journal when the next one asks
+    /// (`crate::watch::ask_idle`, which says why nothing is lost by it).
+    fn idle(stop: &dyn Fn() -> bool) {
+        let began = Instant::now();
+        let (asked, found, cut) = {
+            let _round = crate::timeline::span("the line: asking the write watch ahead");
+            crate::watch::ask_idle(stop)
+        };
+        STATS[AHEAD_ROUNDS].fetch_add(1, Relaxed);
+        STATS[AHEAD_ASKED].fetch_add(asked, Relaxed);
+        STATS[AHEAD_FOUND].fetch_add(found, Relaxed);
+        STATS[AHEAD_CUT].fetch_add(u64::from(cut), Relaxed);
+        STATS[AHEAD_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    }
+
     fn met(ask: &Ask) -> bool {
         match ask {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
@@ -1737,7 +1846,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present; parts joined; what our thread spent taking the
 /// lists of submissions whose translation was done out of the line.
-static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static STATS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -1759,6 +1868,14 @@ const CROSS_JOINED: usize = 12;
 /// Bounded GPU-busy lookahead waits (`VICTORY_JOIN_WAIT_US`) that caught a
 /// translating `Job::Lists` in time to merge it into the current flight.
 const LOOKAHEAD_HITS: usize = 13;
+/// Rounds of asking the write watch ahead while the line was idle
+/// (`VICTORY_SUBMIT_EARLY`), the spans they asked about, those found
+/// written, the rounds cut short by something coming, and their microseconds.
+const AHEAD_ROUNDS: usize = 14;
+const AHEAD_ASKED: usize = 15;
+const AHEAD_FOUND: usize = 16;
+const AHEAD_CUT: usize = 17;
+const AHEAD_US: usize = 18;
 
 /// Default joined-part and joined-list caps used when joining is enabled in
 /// `crate::host::joins()` and the corresponding env var is not explicitly set.
@@ -2094,6 +2211,17 @@ pub(super) fn line(frames: f64) {
         s[CROSS_JOINED] / frames,
         s[LOOKAHEAD_HITS] / frames
     );
+    if s[AHEAD_ROUNDS] > 0.0 {
+        tracing::info!(
+            "the write watch asked ahead while the line was idle, per frame (VICTORY_SUBMIT_EARLY): {:.1} rounds, \
+             {:.0} spans asked, {:.0} found written, {:.1} rounds cut short by work, {:.2} ms",
+            s[AHEAD_ROUNDS] / frames,
+            s[AHEAD_ASKED] / frames,
+            s[AHEAD_FOUND] / frames,
+            s[AHEAD_CUT] / frames,
+            ms(AHEAD_US)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2959,5 +3087,110 @@ mod tests {
         assert_eq!(parse_join_limits((8, 48), Some("8"), None), (8, 192));
         // Explicit overrides respected.
         assert_eq!(parse_join_limits((16, 96), Some("12"), Some("128")), (12, 128));
+    }
+
+    /// While nothing in the line is free to run, empty or standing at a
+    /// wait that is told, the thread works ahead ([`Work::idle`]), never
+    /// while an entry is being done; what comes meanwhile cuts the round
+    /// short and is done right after it, in order; and after [`AHEAD_FOR`]
+    /// with nothing done, no more rounds come.
+    #[test]
+    fn the_thread_works_ahead_while_idle_and_stops_for_what_comes() {
+        enum I {
+            Run(&'static str, Log),
+            /// Stands until the flag is up (told by `wake`).
+            Hold(Arc<AtomicBool>, Log),
+        }
+        static LINE: OnceLock<&'static Lane<I>> = OnceLock::new();
+        static ROUNDS: AtomicU64 = AtomicU64::new(0);
+        static STOPPED: AtomicU64 = AtomicU64::new(0);
+        /// A round is under way, and whether the line held anything when it began.
+        static IN_ROUND: AtomicBool = AtomicBool::new(false);
+        static STANDING: AtomicBool = AtomicBool::new(false);
+        /// How long a round goes on unless cut short.
+        static ROUND_MS: AtomicU64 = AtomicU64::new(60_000);
+        impl Work for I {
+            type Ask = Arc<AtomicBool>;
+            fn ask(&self) -> Option<Self::Ask> {
+                match self {
+                    I::Hold(up, _) => Some(up.clone()),
+                    I::Run(..) => None,
+                }
+            }
+            fn met(up: &Self::Ask) -> bool {
+                up.load(SeqCst)
+            }
+            fn try_ready_fast(&self) -> Option<bool> {
+                Some(self.ask().is_none_or(|up| Self::met(&up)))
+            }
+            fn shows(&self) -> bool {
+                false
+            }
+            fn runs(&self) -> bool {
+                matches!(self, I::Run(..))
+            }
+            fn go(self, _forced: bool) {
+                let (name, log) = match self {
+                    I::Run(name, log) => (name, log),
+                    I::Hold(_, log) => ("hold", log),
+                };
+                let during = if IN_ROUND.load(SeqCst) { " during a round" } else { "" };
+                log.lock().unwrap().push(format!("{name}{during}"));
+            }
+            fn idle_every() -> Option<Duration> {
+                Some(Duration::from_millis(1))
+            }
+            fn idle(stop: &dyn Fn() -> bool) {
+                assert!(!IN_ROUND.swap(true, SeqCst), "two rounds at once");
+                STANDING.store(LINE.get().is_some_and(|line| !line.lock().items.is_empty()), SeqCst);
+                ROUNDS.fetch_add(1, SeqCst);
+                let began = Instant::now();
+                while began.elapsed() < Duration::from_millis(ROUND_MS.load(SeqCst)) {
+                    if stop() {
+                        STOPPED.fetch_add(1, SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                IN_ROUND.store(false, SeqCst);
+            }
+        }
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        };
+        let lane: &'static Lane<I> = Box::leak(Box::new(Lane::new()));
+        assert!(LINE.set(lane).is_ok());
+        let log: Log = Default::default();
+        // Standing at a wait that is told: a round comes (the line held
+        // something when it began), and goes on until the wait is met and
+        // told; then what stood goes, in order, after the round.
+        let up = Arc::new(AtomicBool::new(false));
+        lane.push(1, [I::Hold(up.clone(), log.clone()), I::Run("first", log.clone())]);
+        std::thread::spawn(|| lane.serve());
+        until("no round while the line stood", &|| IN_ROUND.load(SeqCst) && STANDING.load(SeqCst));
+        assert!(log.lock().unwrap().is_empty());
+        up.store(true, SeqCst);
+        lane.wake();
+        until("what stood did not go", &|| log.lock().unwrap().len() == 2);
+        assert_eq!(*log.lock().unwrap(), ["hold", "first"]);
+        assert_eq!(STOPPED.load(SeqCst), 1);
+        // The line empty: a round comes, and a submission cuts it short.
+        until("no round while the line was empty", &|| IN_ROUND.load(SeqCst) && !STANDING.load(SeqCst));
+        lane.push(1, [I::Run("second", log.clone())]);
+        lane.drain();
+        assert_eq!(*log.lock().unwrap(), ["hold", "first", "second"]);
+        assert_eq!(STOPPED.load(SeqCst), 2);
+        // Nothing done for a while: the rounds end.
+        ROUND_MS.store(5, SeqCst);
+        std::thread::sleep(AHEAD_FOR * 4);
+        let rounds = ROUNDS.load(SeqCst);
+        std::thread::sleep(AHEAD_FOR * 2);
+        assert_eq!(ROUNDS.load(SeqCst), rounds);
+        assert!(!IN_ROUND.load(SeqCst));
+        assert!(rounds >= 3);
     }
 }

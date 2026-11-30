@@ -1479,6 +1479,149 @@ pub(crate) fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// How long the thread that prepares submissions (`crate::queue::behind`,
+/// `VICTORY_ASYNC_SUBMIT`) lets pass, while it has nothing to prepare,
+/// between rounds of asking the kernel about the memory that submissions'
+/// askings found written lately ([`ask_idle`]): `VICTORY_SUBMIT_EARLY=<ms>`
+/// (`1`: a millisecond; fractions do). Unset or `0`: no rounds, as before.
+/// Needs [`once`].
+///
+/// The first submission of a frame asked in one go about everything the
+/// title wrote while it recorded the frame: 2.5 of the 7.7 ms that
+/// submission was prepared in, with the title standing at its present
+/// behind it, while the thread had waited 6 ms just before for the title to
+/// submit (trace of 2026-11-30). An asking costs mostly the pages it finds
+/// written (some 0.6 us a page found, 1.3-2 us a MB looked at). Asked in
+/// rounds meanwhile, those pages are in the journal when the submission
+/// comes, and its own asking finds those written since the last round.
+///
+/// Why nothing is lost: a round is an asking like any other thread's
+/// ([`dirty_pages_in`], not guarded). Each range is held while the kernel
+/// is asked and clears its bits, and what it found is noted in the journal,
+/// under a number of its own, before anybody else may ask about it; host
+/// copies compare the journal with what they took, whoever asked. The
+/// submission still asks about all of its ranges, and so finds whatever was
+/// written after a round. A round sets nothing of the submission's one
+/// asking ([`ask_once`]'s `ahead`, `kept`), and a range that one stands for
+/// is answered from the journal, not asked. Only write-watched memory is
+/// asked (spans the kernel answered a submission's asking for): view
+/// memory, its guards and their faults, is left to the submission's asking,
+/// as before. What a round costs besides its time: a page the title writes
+/// again after it is reported again (and faults once more in the kernel).
+pub(crate) fn idle_every() -> Option<std::time::Duration> {
+    static EVERY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| parse_idle_every(std::env::var("VICTORY_SUBMIT_EARLY").ok().as_deref()).filter(|_| once()))
+}
+
+/// [`idle_every`] from the variable's text: milliseconds, none if unset, `0`,
+/// or not a number.
+fn parse_idle_every(raw: Option<&str>) -> Option<std::time::Duration> {
+    let ms = raw?.trim().parse::<f64>().ok()?;
+    std::time::Duration::try_from_secs_f64(ms / 1000.0).ok().filter(|d| !d.is_zero())
+}
+
+/// The submissions' askings ([`ask_once`]) so far: what [`IDLE`] counts in.
+static ONCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A span no asking found written in this many submissions' askings (two
+/// or three frames) is left out of the rounds.
+const IDLE_WINDOW: u64 = 64;
+/// Spans kept at most.
+const IDLE_MOST: usize = 1024;
+
+/// For [`ask_idle`]: spans of 64 KiB pages `[first, last)` that a
+/// submission's asking found written, each one the kernel answered for
+/// (inside one write-watched reservation), with [`ONCES`] when an asking
+/// (a round's too) last found it written; and the page the next round
+/// begins at, so that rounds cut short go on where the last one stopped.
+static IDLE: Mutex<(BTreeMap<(usize, usize), u64>, usize)> = Mutex::new((BTreeMap::new(), 0));
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`found_written`] is told on this thread without the switch.
+    static IDLE_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a submission's asking tells [`found_written`].
+fn idle_recording() -> bool {
+    #[cfg(test)]
+    if IDLE_RECORD.with(std::cell::Cell::get) {
+        return true;
+    }
+    idle_every().is_some()
+}
+
+/// A submission's asking found pages of `[first, last)` written.
+fn found_written(first: usize, last: usize) {
+    let now = ONCES.load(std::sync::atomic::Ordering::Relaxed);
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    idle.0.insert((first, last), now);
+    if idle.0.len() > IDLE_MOST {
+        idle.0.retain(|_, seen| now.saturating_sub(*seen) <= IDLE_WINDOW);
+        while idle.0.len() > IDLE_MOST {
+            idle.0.pop_first();
+        }
+    }
+}
+
+/// A round of asking ahead ([`idle_every`]): asks about the spans that
+/// askings found written lately, one at a time, each as [`writes`] would
+/// (held, asked, noted), until all were asked or `stop` says to stop.
+/// Returns the spans asked, those of them found written, and whether it was
+/// cut short.
+pub(crate) fn ask_idle(stop: &dyn Fn() -> bool) -> (u64, u64, bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (spans, from) = {
+        let now = ONCES.load(Relaxed);
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.0.retain(|_, seen| now.saturating_sub(*seen) <= IDLE_WINDOW);
+        let mut spans: Vec<(usize, usize)> = idle.0.keys().copied().collect();
+        // (Spans that share a page lie in one reservation: one asking.)
+        collapse_strict_pages(&mut spans);
+        (spans, idle.1)
+    };
+    if spans.is_empty() {
+        return (0, 0, false);
+    }
+    let start = spans.partition_point(|s| s.0 < from) % spans.len();
+    let (mut asked, mut cut, mut next) = (0, false, from);
+    let (mut found, mut gone) = (Vec::new(), Vec::new());
+    for k in 0..spans.len() {
+        if stop() {
+            cut = true;
+            break;
+        }
+        let (first, last) = spans[(start + k) % spans.len()];
+        let mark = journal_watermark();
+        match dirty_pages_in(first * PAGE, last * PAGE, false, |_, _, _, _| ()) {
+            Some(()) => {
+                asked += 1;
+                // (Or another thread noted something meanwhile: kept a while longer.)
+                if journal_watermark() != mark {
+                    found.push((first, last));
+                }
+            }
+            // Not write-watched memory of one reservation any more (freed,
+            // mapped anew): a submission's asking tells again if it is.
+            None => gone.push((first, last)),
+        }
+        next = last;
+    }
+    let now = ONCES.load(Relaxed);
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    idle.1 = next;
+    // (The spans a collapsed one was made of begin inside it.)
+    for &(first, last) in &found {
+        idle.0.range_mut((first, 0)..(last, 0)).for_each(|(_, seen)| *seen = now.max(*seen));
+    }
+    for &(first, last) in &gone {
+        let keys: Vec<(usize, usize)> = idle.0.range((first, 0)..(last, 0)).map(|(k, _)| *k).collect();
+        for k in keys {
+            idle.0.remove(&k);
+        }
+    }
+    (asked, found.len() as u64, cut)
+}
+
 /// Sorts `list` and collapses identical or strictly-overlapping page intervals
 /// (`a < prev.1`), never collapsing merely touching intervals (`a == prev.1`),
 /// which may straddle adjacent `VirtualAlloc` reservations.
@@ -1528,6 +1671,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    ONCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ask_once_end();
     let light_on = light();
     // Convert valid byte ranges to 64 KiB page intervals and sort/merge
@@ -1709,6 +1853,10 @@ fn ask_run_once(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, writ
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
     if let Some(pages) = kernel_written(first, last) {
         ensure_watched_reservation(first, last);
+        // (Asked again in rounds while the line is idle, `VICTORY_SUBMIT_EARLY`.)
+        if !pages.is_empty() && idle_recording() {
+            found_written(first, last);
+        }
         written.extend(pages);
         asked.push((first, last));
         return;
@@ -5752,6 +5900,78 @@ mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_SUBMIT_EARLY`: milliseconds, off unless given.
+    #[test]
+    fn rounds_ahead_are_off_unless_asked_for() {
+        use std::time::Duration;
+        assert_eq!(parse_idle_every(None), None);
+        assert_eq!(parse_idle_every(Some("0")), None);
+        assert_eq!(parse_idle_every(Some("off")), None);
+        assert_eq!(parse_idle_every(Some("-1")), None);
+        assert_eq!(parse_idle_every(Some(" 1 ")), Some(Duration::from_millis(1)));
+        assert_eq!(parse_idle_every(Some("0.5")), Some(Duration::from_micros(500)));
+    }
+
+    /// A round ahead ([`ask_idle`]) asks about what a submission's asking
+    /// found written, and loses nothing: what the title wrote before the
+    /// round is in the journal from the round, what it wrote after is found
+    /// by the next submission's asking, and a host copy that took the memory
+    /// before all of it sees every page written since.
+    #[test]
+    fn rounds_ahead_ask_what_submissions_found_written_and_lose_nothing() {
+        const SIZE: usize = 8 * PAGE;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let (start, end) = (p, p + SIZE);
+        let (first, last) = (p / PAGE, p / PAGE + 8);
+        // SAFETY: committed pages of ours.
+        let write = |k: usize| unsafe { ((p + k * PAGE + 8) as *mut u8).write_volatile(1) };
+        let noted = |k: usize| journal().written.get(first + k);
+        let ours = || IDLE.lock().unwrap().0.keys().any(|&(a, b)| a < last && first < b);
+        // A host copy takes all of it.
+        let (taken, _) = writes(start, end, false).expect("watched");
+        // The title writes, a submission's asking finds it: the rounds know.
+        write(1);
+        IDLE_RECORD.with(|r| r.set(true));
+        ask_once(&[(start, end)]);
+        IDLE_RECORD.with(|r| r.set(false));
+        ask_once_end();
+        let submitted = noted(1).expect("found by the submission");
+        assert!(submitted > taken);
+        assert!(ours());
+        // A round cut short at once asks about nothing.
+        assert_eq!(ask_idle(&|| true), (0, 0, true));
+        // The title writes again: a round finds it, before any submission asks.
+        write(3);
+        let (asked, found, cut) = ask_idle(&|| false);
+        assert!(asked >= 1 && found >= 1 && !cut, "{asked} {found} {cut}");
+        let early = noted(3).expect("found by the round");
+        assert!(early > submitted);
+        // The title writes after the round: the next submission's asking finds it.
+        write(5);
+        ask_once(&[(start, end)]);
+        ask_once_end();
+        let after = noted(5).expect("found by the submission after the round");
+        assert!(after > early);
+        assert_eq!(noted(3), Some(early), "the round's answer stands");
+        assert_eq!(noted(1), Some(submitted));
+        // What the copy that took all of it first sees written since: everything.
+        let (_, since) = writes(start, end, false).expect("watched");
+        let since: Vec<usize> = since.into_iter().filter(|&(_, w)| w > taken).map(|(page, _)| page - first).collect();
+        assert_eq!(since, [1, 3, 5]);
+        // A round that finds nothing written keeps the span a while all the same.
+        assert!(ask_idle(&|| false).0 >= 1);
+        assert!(ours());
+        title_memory_freed(start, SIZE);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        // (Not asked again: memory freed here may be another test's soon.)
+        IDLE.lock().unwrap().0.retain(|&(a, b), _| !(a < last && first < b));
     }
 
     /// A kernel read into a guarded view block fails; opened first, it
