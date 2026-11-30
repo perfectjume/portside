@@ -728,6 +728,26 @@ fn start() {
             } else {
                 crate::cores::keep_on_all_cores("victory-list-all");
             }
+            // `VICTORY_LIST_PRIORITY=below|lowest`: these threads under normal priority, so the
+            // title's job threads take the P-cores first while both are ready (unset: normal).
+            #[cfg(windows)]
+            {
+                static PRIORITY: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+                let p = *PRIORITY.get_or_init(|| match std::env::var("VICTORY_LIST_PRIORITY").as_deref() {
+                    Ok("below") => windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                    Ok("lowest") => windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST,
+                    _ => 0,
+                });
+                if p != 0 {
+                    // SAFETY: this thread's own priority.
+                    unsafe {
+                        windows_sys::Win32::System::Threading::SetThreadPriority(
+                            windows_sys::Win32::System::Threading::GetCurrentThread(),
+                            p,
+                        )
+                    };
+                }
+            }
             crate::queue::no_drain_here();
             loop {
                 let recording = {
