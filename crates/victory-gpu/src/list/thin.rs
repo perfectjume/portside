@@ -26,6 +26,30 @@
 //! right after. Objects named (pipelines, resources) must live until the list
 //! has run; a recording the title resets or releases without submitting it is
 //! not run any further.
+//!
+//! When translation begins: a list small enough to be joined with its
+//! neighbours of the submission onto one host list (`VICTORY_COALESCE_LISTS`)
+//! is kept until it is submitted, since only then is it known which lists it
+//! goes with; one that grew past [`COALESCE_MAX_WORDS`] is handed over while
+//! the title still records. With `VICTORY_THIN_AT_CLOSE=1` ([`at_close`]) a
+//! list is handed over whole at its Close instead, onto a host list of its
+//! own, so that it is translated (mostly) by the time the title submits it:
+//! the title records a frame's lists and submits them in a burst at the end,
+//! and the translations behind the submissions ran meanwhile with the card
+//! idle. Nothing a translation needs is known only at the submission: the
+//! host list's engine is the list's type (not the queue's), the order of the
+//! lists and the queue are the line's ([`submitted`] gives the recordings in
+//! the submission's order whatever their translation's), and textures'
+//! states and what title memory the card reads are settled when the
+//! submission is prepared. A list submitted twice without a reset runs once
+//! and one never submitted is let go of, as with streams handed over before.
+//! What differs from translating at the submission: what the translation
+//! itself reads of title memory (a draw's tables' records, a few constants)
+//! is read as it is at the Close, not at the submit (still later than at the
+//! call, where lists without `VICTORY_THIN` read it); a list closed and then
+//! reset or released unsubmitted may have been translated (and its slots
+//! made) all the same; and such lists are no longer joined with others.
+//! Lists with work of ours in them ([`put_external`]) stay at the submit.
 
 use super::*;
 use std::collections::VecDeque;
@@ -52,6 +76,9 @@ const FLAG_WAIT: u8 = 1 << 2;
 const FLAG_SEAL_AFTER: u8 = 1 << 3;
 const FLAG_WRITE_VALUE: u8 = 1 << 4;
 const FLAG_OWNED_BOX: u8 = 1 << 5;
+/// Work of ours (`EXTERNAL`): such a list is translated at its submission
+/// even with [`at_close`].
+const FLAG_EXTERNAL: u8 = 1 << 6;
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -116,6 +143,49 @@ fn effective_max_lists() -> usize {
     } else {
         coalesce_max_lists()
     }
+}
+
+/// Whether a list's translation begins at its Close, on a host list of its
+/// own, rather than at its submission (`VICTORY_THIN_AT_CLOSE=1`; off by
+/// default), and from how many recorded words on
+/// (`VICTORY_THIN_AT_CLOSE_WORDS=<n>`, default `0`: every list; smaller ones
+/// stay to be joined at the submission as before): `None` when off. Lists
+/// with work of ours in them, and pure state-only ones that are dropped at
+/// the submission, are left to it. What changes, and why it is all right,
+/// is in the module's documentation. Read once.
+fn at_close() -> Option<usize> {
+    static AT: OnceLock<Option<usize>> = OnceLock::new();
+    *AT.get_or_init(|| {
+        std::env::var_os("VICTORY_THIN_AT_CLOSE")
+            .is_some_and(|v| v == "1")
+            .then(|| {
+                std::env::var("VICTORY_THIN_AT_CLOSE_WORDS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0)
+            })
+    })
+}
+
+/// Whether a list closed with `op_flags` and `total_words` recorded words
+/// is handed over to be translated at its Close: when coalescing is off
+/// (`max_lists == 1`, as before), or with `at_close` (the fewest words) for a
+/// list without work of ours; never a pure state-only list that `drop_empty`
+/// drops at the submission.
+fn begins_at_close(
+    op_flags: u8,
+    total_words: usize,
+    drop_empty: bool,
+    max_lists: usize,
+    at_close: Option<usize>,
+) -> bool {
+    if drop_empty && op_flags & (FLAG_GPU | FLAG_CPU) == 0 {
+        return false;
+    }
+    if max_lists == 1 {
+        return true;
+    }
+    at_close.is_some_and(|fewest| op_flags & FLAG_EXTERNAL == 0 && total_words >= fewest)
 }
 
 /// Mirrors `list::value_written`'s `VICTORY_CUT_WRITES=1` switch (off by
@@ -354,6 +424,26 @@ impl Front {
     }
 
     fn close(&mut self) {
+        // When coalescing is disabled (`effective_max_lists() == 1`), or with
+        // `VICTORY_THIN_AT_CLOSE=1`, and worker threads are running, stream
+        // non-empty closed lists immediately so translation overlaps with
+        // title recording before submission. Pure-empty lists (under
+        // `drop_empty_on()`), lists with work of ours under the switch, and
+        // coalescable lists stay buffered locally until `submitted()`.
+        let now = WORKERS_STARTED.load(Acquire)
+            && begins_at_close(
+                self.op_flags,
+                self.total_words,
+                drop_empty_on(),
+                effective_max_lists(),
+                at_close(),
+            );
+        self.close_with(now);
+    }
+
+    /// [`Self::close`], the recording handed over to be translated now if
+    /// `now` (and it was begun), else kept for [`submitted`].
+    fn close_with(&mut self, now: bool) {
         if self.closed {
             return;
         }
@@ -364,20 +454,18 @@ impl Front {
             return;
         }
         self.closed = true;
-        // When coalescing is disabled (`effective_max_lists() == 1`) and worker
-        // threads are running, stream non-empty closed lists immediately so
-        // translation overlaps with title recording before submission.
-        // Pure-empty lists (under `drop_empty_on()`) and coalescable lists stay
-        // buffered locally until `submitted()`.
-        if self.active
-            && WORKERS_STARTED.load(Acquire)
-            && effective_max_lists() == 1
-            && (!drop_empty_on() || !self.is_pure_empty())
-        {
-            self.words.push(CLOSE);
-            self.total_words += 1;
-            self.promote_to_streamed();
+        if self.active && now {
+            self.hand_over_at_close();
         }
+    }
+
+    /// Hands the whole of a closed, buffered recording over to be translated
+    /// now, as one stream ending in its `CLOSE`, onto a host list of its own.
+    fn hand_over_at_close(&mut self) {
+        self.words.push(CLOSE);
+        self.total_words += 1;
+        self.promote_to_streamed();
+        AT_CLOSE.fetch_add(1, Relaxed);
     }
 }
 
@@ -401,6 +489,8 @@ static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static DROPPED_EMPTY: AtomicU64 = AtomicU64::new(0);
 static COALESCED_IN: AtomicU64 = AtomicU64::new(0);
 static COALESCED_OUT: AtomicU64 = AtomicU64::new(0);
+/// Recordings handed over whole at their Close since the last frame-rate line.
+static AT_CLOSE: AtomicU64 = AtomicU64::new(0);
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1073,14 +1163,16 @@ pub(crate) fn line(frames: f64) {
     let dropped = DROPPED_EMPTY.swap(0, Relaxed) as f64 / frames;
     let coal_in = COALESCED_IN.swap(0, Relaxed) as f64 / frames;
     let coal_out = COALESCED_OUT.swap(0, Relaxed) as f64 / frames;
+    let at_close = AT_CLOSE.swap(0, Relaxed) as f64 / frames;
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} host lists (coalesced {:.1} -> {:.1}, {:.1} empty dropped), {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} host lists (coalesced {:.1} -> {:.1}, {:.1} empty dropped, {:.1} begun at their Close), {:.1} pieces; left in the middle {:.2}",
         s[0],
         s[1] / 1000.0,
         s[2],
         coal_in,
         coal_out,
         dropped,
+        at_close,
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
@@ -1268,7 +1360,7 @@ const fn build_op_flags() -> [u8; 64] {
     t[Plain::RESOLVE as usize] = FLAG_GPU | FLAG_CPU | FLAG_SEAL_AFTER;
     t[CLEAR_DSV as usize] = FLAG_GPU | FLAG_CPU | FLAG_SEAL_AFTER;
     t[COPY_TEXTURE as usize] = FLAG_GPU | FLAG_CPU | FLAG_SEAL_AFTER;
-    t[EXTERNAL as usize] = FLAG_GPU | FLAG_CPU | FLAG_SEAL_AFTER | FLAG_OWNED_BOX;
+    t[EXTERNAL as usize] = FLAG_GPU | FLAG_CPU | FLAG_SEAL_AFTER | FLAG_OWNED_BOX | FLAG_EXTERNAL;
 
     t
 }
@@ -2440,6 +2532,122 @@ mod tests {
             partition_batches(&standalone_items, default_policy),
             vec![0..1, 1..2, 2..3]
         );
+    }
+
+    /// `VICTORY_THIN_AT_CLOSE`: a list is handed over at its Close only when
+    /// asked for (or with coalescing off, as before), with enough words, and
+    /// without work of ours; a pure state-only list never (it is dropped at
+    /// the submission).
+    #[test]
+    fn begins_at_close_only_when_asked_and_safe() {
+        let draw = op_flags(Plain::DRAW as u64);
+        let external = op_flags(EXTERNAL);
+        assert_ne!(external & FLAG_EXTERNAL, 0);
+        assert_eq!(op_flags(UPLOAD) & FLAG_EXTERNAL, 0);
+        // Off, with coalescing: at the submission, as before.
+        assert!(!begins_at_close(draw, 10_000, true, 16, None));
+        // Coalescing off: at the Close, as before (work of ours too).
+        assert!(begins_at_close(draw, 10, true, 1, None));
+        assert!(begins_at_close(draw | external, 10, true, 1, None));
+        // On: from the fewest words on, without work of ours.
+        assert!(begins_at_close(draw, 10, true, 16, Some(0)));
+        assert!(begins_at_close(draw, 4096, true, 16, Some(4096)));
+        assert!(!begins_at_close(draw, 4095, true, 16, Some(4096)));
+        assert!(!begins_at_close(draw | external, 10_000, true, 16, Some(0)));
+        // Pure state-only lists are dropped at the submission either way,
+        // unless dropping is off.
+        assert!(!begins_at_close(0, 10_000, true, 16, Some(0)));
+        assert!(!begins_at_close(0, 10_000, true, 1, None));
+        assert!(begins_at_close(0, 10_000, false, 16, Some(0)));
+    }
+
+    /// A list handed over at its Close is one stream from its `RESET` to its
+    /// `CLOSE`, given to the submission as it is (not joined with others);
+    /// submitted again without a reset it runs no more, and reset before it
+    /// was submitted it is let go of.
+    #[test]
+    fn a_list_handed_over_at_its_close_is_its_submissions_recording() {
+        // Takes `rec` out of the work for the threads that translate (none
+        // run in tests): what it was given to translate.
+        let take = |rec: &Arc<Recording>| -> Vec<u64> {
+            held(&READY).retain(|r| !Arc::ptr_eq(r, rec));
+            let inner = held(&rec.inner);
+            assert!(inner.scheduled);
+            inner.chunks.iter().flatten().copied().collect()
+        };
+        let ops_of = |stream: &[u64]| {
+            let mut ops = Vec::new();
+            let mut i = 0;
+            while i < stream.len() {
+                ops.push(stream[i] & 0xffff);
+                i += 1 + (stream[i] >> 16) as usize;
+            }
+            ops
+        };
+
+        let mut list = super::super::boxed(0, std::ptr::null(), true);
+        let ptr: This = std::ptr::from_mut(&mut *list).cast_const().cast();
+        list.thin.begin(0, std::ptr::null());
+        list.thin.put(Plain::TOPOLOGY as u64, &[4]);
+        // More than a chunk: what was buffered goes along, in order.
+        for _ in 0..(CHUNK / 5 + 10) {
+            list.thin.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        }
+        list.thin.close_with(true);
+        assert!(list.thin.closed && list.thin.streamed && list.thin.buffered.is_empty());
+        let rec = list
+            .thin
+            .recording
+            .clone()
+            .expect("handed over at its Close");
+        let stream = take(&rec);
+        let ops = ops_of(&stream);
+        assert_eq!(ops.first(), Some(&RESET));
+        assert_eq!(ops.last(), Some(&CLOSE));
+        assert_eq!(
+            ops.iter().filter(|&&op| op == Plain::DRAW as u64).count(),
+            CHUNK / 5 + 10
+        );
+        assert_eq!(ops.iter().filter(|&&op| op == CLOSE).count(), 1);
+        // A second Close changes nothing.
+        list.thin.close_with(true);
+        assert!(held(&rec.inner).chunks.iter().flatten().eq(stream.iter()));
+
+        // The submission names it as it is; one again without a reset, nothing.
+        let recs = submitted(&[ptr]);
+        assert_eq!(recs.len(), 1);
+        assert!(Arc::ptr_eq(&recs[0], &rec));
+        assert!(list.thin.submitted && list.thin.recording.is_none());
+        assert!(submitted(&[ptr]).is_empty());
+        assert!(!rec.abandoned.load(Acquire));
+
+        // Its stream translates to its end.
+        let mut target = super::super::boxed(0, std::ptr::null(), true);
+        let target_ptr: This = std::ptr::from_mut(&mut *target).cast_const().cast();
+        assert_eq!(
+            translate(target_ptr, &stream, || false),
+            (ops.len() as u64, true)
+        );
+
+        // Closed and reset again before any submission: let go of.
+        list.thin.begin(0, std::ptr::null());
+        list.thin.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        list.thin.close_with(true);
+        let unsent = list
+            .thin
+            .recording
+            .clone()
+            .expect("handed over at its Close");
+        let _ = take(&unsent);
+        list.thin.begin(0, std::ptr::null());
+        assert!(unsent.abandoned.load(Acquire));
+        // Not handed over at its Close: kept for the submission.
+        list.thin.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        list.thin.close_with(false);
+        assert!(
+            !list.thin.streamed && list.thin.recording.is_none() && !list.thin.words.is_empty()
+        );
+        list.thin.leave();
     }
 
     /// Assembling multiple buffered recordings into a single coalesced batch

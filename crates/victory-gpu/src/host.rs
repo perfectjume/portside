@@ -128,8 +128,80 @@ unsafe impl Sync for Host {}
 /// the submission count they wait for. The title's descriptor writes and
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
-/// texture (a device hang).
+/// texture (a device hang). Only [`bury`] locks it: what is retired is put
+/// into [`RETIRING`] and taken over from there.
 static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// What [`retire`] and its kin were given and [`bury`] has not taken over
+/// into [`RETIRED`] yet, in lanes by the thread that gave it ([`retire_lane`]).
+/// Each thread puts into its own lane (threads share lanes only past
+/// [`retire_lanes`]), so threads letting go of objects at the same time wait
+/// neither for each other nor for [`bury`]: with one lock for all (and
+/// descriptor slots' old resources alone retired 20,000 times a frame), the
+/// threads that translate lists (`crate::list::thin`) queued on it, behind
+/// each other and behind [`bury`], and were woken up to 0.4 ms late (thread
+/// timeline of 2026-11-30). What is retired waits for the same submissions
+/// as before, and is dropped no earlier.
+static RETIRING: [RetireLane; RETIRE_LANES] = [const { RetireLane(Mutex::new(Vec::new())) }; RETIRE_LANES];
+const RETIRE_LANES: usize = 16;
+/// A lane of [`RETIRING`], on a cache line of its own.
+#[repr(align(64))]
+struct RetireLane(Mutex<Vec<(u64, Retired)>>);
+
+/// How many of [`RETIRING`]'s lanes threads are spread over
+/// (`VICTORY_RETIRE_LANES=<n>`, 1 to 16, default 16; `1`: all threads put
+/// into one, one lock for all as before). Read once.
+fn retire_lanes() -> usize {
+    static LANES: OnceLock<usize> = OnceLock::new();
+    *LANES.get_or_init(|| {
+        std::env::var("VICTORY_RETIRE_LANES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(RETIRE_LANES)
+            .clamp(1, RETIRE_LANES)
+    })
+}
+
+/// The calling thread's lane of [`RETIRING`], locked.
+fn retire_lane() -> std::sync::MutexGuard<'static, Vec<(u64, Retired)>> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static LANE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    let lane = LANE
+        .try_with(|lane| {
+            if lane.get() == usize::MAX {
+                lane.set(NEXT.fetch_add(1, Ordering::Relaxed) % retire_lanes());
+            }
+            lane.get()
+        })
+        .unwrap_or(0);
+    RETIRING[lane].0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes over what [`RETIRING`]'s lanes hold into `retired` (locked by the
+/// caller), by the submission count each waits for (in the order given for
+/// equal counts of a lane): as near to that order as [`RETIRED`] was.
+fn take_retiring(retired: &mut std::collections::VecDeque<(u64, Retired)>) {
+    take_retiring_from(&RETIRING, retired);
+}
+
+/// [`take_retiring`] from `lanes`.
+fn take_retiring_from(lanes: &[RetireLane], retired: &mut std::collections::VecDeque<(u64, Retired)>) {
+    let mut taken: Vec<(u64, Retired)> = Vec::with_capacity(256);
+    for lane in lanes {
+        let mut held = lane.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.is_empty() {
+            // (The lane keeps its room for what comes next.)
+            taken.append(&mut held);
+        }
+    }
+    if taken.is_empty() {
+        return;
+    }
+    taken.sort_by_key(|(at, _)| *at);
+    retired.extend(taken);
+}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -535,10 +607,8 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+    let retired = (started, Retired::Any(Box::new(object)));
+    retire_lane().push(retired);
 }
 
 /// [`retire`] for a resource.
@@ -551,11 +621,11 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    retire_lane().push((started, Retired::Resource(object)));
 }
 
 /// Batched [`retire_resource`]: deduplicates repeated references to the same
-/// COM resource before acquiring the global `RETIRED` mutex once.
+/// COM resource before acquiring the thread's [`RETIRING`] lane once.
 pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
     if objects.is_empty() {
         return;
@@ -573,8 +643,7 @@ pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
         return;
     }
     RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
-    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-    retired.extend(objects.into_iter().map(|object| (started, Retired::Resource(object))));
+    retire_lane().extend(objects.into_iter().map(|object| (started, Retired::Resource(object))));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -598,6 +667,7 @@ fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        take_retiring(&mut retired);
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
         if n == 0 {
             return;
@@ -1339,6 +1409,48 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// What the lanes of retired objects hold is taken over whole, ordered
+    /// by the submission count each waits for (a lane's own order kept for
+    /// equal counts), behind what was taken before; the lanes keep their
+    /// room; nothing is dropped by the taking.
+    #[test]
+    fn retired_lanes_are_taken_over_in_submission_order() {
+        use super::{RetireLane, Retired, take_retiring_from};
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use std::sync::{Arc, Mutex};
+        struct Mark(u32, Arc<AtomicUsize>);
+        impl Drop for Mark {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mark = |at: u64, n: u32| (at, Retired::Any(Box::new(Mark(n, dropped.clone()))));
+        let lanes = [const { RetireLane(Mutex::new(Vec::new())) }; 3];
+        lanes[0].0.lock().unwrap().extend([mark(5, 0), mark(7, 1), mark(7, 2)]);
+        lanes[2].0.lock().unwrap().extend([mark(4, 3), mark(7, 4), mark(9, 5)]);
+        let mut retired = std::collections::VecDeque::from([mark(3, 6)]);
+        take_retiring_from(&lanes, &mut retired);
+        let order: Vec<(u64, u32)> = retired
+            .iter()
+            .map(|(at, r)| match r {
+                Retired::Any(any) => (*at, any.downcast_ref::<Mark>().map_or(u32::MAX, |m| m.0)),
+                Retired::Resource(_) => (*at, u32::MAX),
+            })
+            .collect();
+        assert_eq!(order, [(3, 6), (4, 3), (5, 0), (7, 1), (7, 2), (7, 4), (9, 5)]);
+        assert_eq!(dropped.load(Relaxed), 0);
+        for lane in &lanes {
+            assert!(lane.0.lock().unwrap().is_empty());
+        }
+        assert!(lanes[0].0.lock().unwrap().capacity() >= 3);
+        // Empty lanes: nothing changes.
+        take_retiring_from(&lanes, &mut retired);
+        assert_eq!(retired.len(), 7);
+        drop(retired);
+        assert_eq!(dropped.load(Relaxed), 7);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
