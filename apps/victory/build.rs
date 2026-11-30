@@ -13,5 +13,14 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        // `VICTORY_SEGMENT_HEAP=1` at build time: the process's heaps are Windows' segment heap
+        // (`segment-heap.manifest`), an experiment against heap contention on many threads.
+        println!("cargo:rerun-if-env-changed=VICTORY_SEGMENT_HEAP");
+        println!("cargo:rerun-if-changed=segment-heap.manifest");
+        if std::env::var("VICTORY_SEGMENT_HEAP").as_deref() == Ok("1") {
+            let manifest = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("segment-heap.manifest");
+            println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+            println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());
+        }
     }
 }
