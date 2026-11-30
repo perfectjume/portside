@@ -490,12 +490,38 @@ struct Batch {
 /// host command list recording.
 const CLAMP_SYNC_KEY: usize = usize::MAX - 0x76;
 
+/// Whether the title's buffer copies done at their place in the list
+/// (`crate::host::place`, [`State::copied_between`]) leave the next clamp's
+/// wait without copies in it (`VICTORY_CLAMP_COPY_SYNCED=0`: they put
+/// `COPY` in it, as before; on by default).
+///
+/// Such a copy waits for itself: `place`'s `wait_after_copy_write`
+/// (`COPY -> ALL_SHADING | EXECUTE_INDIRECT | COPY`, `COPY_DEST -> SRV |
+/// UAV | INDIRECT_ARGUMENT | ...`; on compute lists `COMPUTE_SHADING` in
+/// place of `ALL_SHADING`) is recorded when the copy phase ends, which
+/// `HostList::before_gpu_work` does ahead of the next command of any kind,
+/// the clamp's dispatch among them (at once after the copy with
+/// `VICTORY_BARRIER_BATCH=0`). So what the copy wrote is visible to the
+/// clamp's reads whatever its own wait holds, and with `COPY` in it that
+/// wait was never left out (only a wait for unordered-access writes
+/// alone is, `HostList::request_enhanced_global`), even after a barrier
+/// of the title's had waited for everything else. The bounds are those of
+/// before: the clamp reads the same bytes, and its waits for shaders and
+/// for the earlier clamp's budget (`COMPUTE_SHADING`, always in it) are
+/// as before.
+pub(crate) fn copies_synced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_COPY_SYNCED").is_none_or(|v| v != "0"))
+}
+
 /// Tracks GPU buffer-writing stages since the previous indirect clamp pass on
 /// the current [`HostList`] so back-to-back clamp passes avoid redundant
 /// full-pipeline `ALL_SHADING | COPY -> COMPUTE` global barriers.
 #[derive(Clone, Copy, Debug, Default)]
 struct ClampSync {
     synced_once: bool,
+    /// `HostList::shadow_write_seq()` at the last clamp, moved past the
+    /// writes of copies that wait for themselves ([`Self::note_synced_copy`]).
     last_shadow_seq: u64,
     dirty_sync: u32,
 }
@@ -509,6 +535,18 @@ impl ClampSync {
     #[inline]
     fn note_copy_write(&mut self) {
         self.dirty_sync |= D3D12_BARRIER_SYNC_COPY.0 as u32;
+    }
+
+    /// A copy that waits for itself ([`copies_synced`]) moved the list's
+    /// write sequence from `before` to `after`: what it wrote needs no wait
+    /// of the clamp's. Only a sequence that nothing else moved since the
+    /// last clamp is carried along, so a write of an untracked path before
+    /// it still widens the next wait to `All`, as before.
+    #[inline]
+    fn note_synced_copy(&mut self, before: u64, after: u64) {
+        if self.last_shadow_seq == before {
+            self.last_shadow_seq = after;
+        }
     }
 
     #[inline]
@@ -7535,6 +7573,24 @@ impl State {
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
+        self.copy_landed();
+        self.clamp_sync.note_copy_write();
+    }
+
+    /// As [`State::copied`], for a copy at its place in the list
+    /// (`HostList::place_copy`) that moved the list's write sequence from
+    /// `before` to `after`: it waits for itself, so the next clamp does not
+    /// wait for copies on its account ([`copies_synced`]; off: it does).
+    pub(crate) fn copied_between(&mut self, before: u64, after: u64) {
+        if !copies_synced() {
+            self.copied();
+            return;
+        }
+        self.copy_landed();
+        self.clamp_sync.note_synced_copy(before, after);
+    }
+
+    fn copy_landed(&mut self) {
         self.window = None;
         if !exact_batch_dirty() {
             self.batch = None;
@@ -7542,7 +7598,6 @@ impl State {
         self.vb_clean_mask = 0;
         self.ib_clean = false;
         self.direct_table_cache.clear();
-        self.clamp_sync.note_copy_write();
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -9236,6 +9291,58 @@ mod tests {
         // Reset restores conservative `All`.
         s.reset();
         assert_eq!(s.classify(true, 7), ClampPreSync::All);
+    }
+
+    #[test]
+    fn clamp_sync_leaves_copies_that_wait_for_themselves_out_of_the_wait() {
+        use super::ClampSync;
+        use crate::indirect::ClampPreSync;
+        use windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        let cs = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+
+        let mut s = ClampSync::default();
+        // A copy before the list's first clamp: still `All`.
+        s.note_synced_copy(0, 1);
+        assert_eq!(s.classify(false, 1), ClampPreSync::All);
+
+        // Clamped at write sequence 5.
+        s.synced_once = true;
+        s.last_shadow_seq = 5;
+        // Copies alone (5 -> 6 -> 7): no wait for copies, only the budget's.
+        s.note_synced_copy(5, 6);
+        s.note_synced_copy(6, 7);
+        assert_eq!(s.classify(true, 7), ClampPreSync::BudgetOnly);
+        // A write after them that nothing accounts for widens to `All`.
+        assert_eq!(s.classify(true, 8), ClampPreSync::All);
+
+        // A write of an untracked path (7 -> 8) before a copy (8 -> 9): the
+        // copy does not account for it, so `All` as before.
+        let mut t = s;
+        t.note_synced_copy(8, 9);
+        assert_eq!(t.classify(true, 9), ClampPreSync::All);
+
+        // A dispatch's writes and a copy: the wait is the dispatch's stage
+        // alone, with no `COPY` in it (left out by `request_enhanced_global`
+        // once a barrier of the title's waited for the dispatch).
+        let mut u = s;
+        u.note_stage_write(cs);
+        u.note_synced_copy(7, 8);
+        assert_eq!(u.classify(true, 8), ClampPreSync::Stages(cs));
+        let (_, _, access_before, _) = crate::indirect::pre_sync_tuple(u.classify(true, 8));
+        assert_eq!(
+            access_before,
+            windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32
+        );
+
+        // The old way (`note_copy_write`) keeps `COPY` in the wait.
+        let mut v = s;
+        v.note_stage_write(cs);
+        v.note_copy_write();
+        let (_, _, access_before, _) = crate::indirect::pre_sync_tuple(v.classify(true, 8));
+        assert_ne!(
+            access_before,
+            windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32
+        );
     }
 
     #[test]

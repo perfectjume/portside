@@ -1128,9 +1128,13 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
+    // The list's write sequence around the copy: what it moved is the
+    // copy's, which waits for itself (`State::copied_between`).
+    let before = list.shadow_write_seq();
     if list.place_copy(to as usize, from as usize, len) {
+        let after = list.shadow_write_seq();
         list.mark_gpu_cmd();
-        with_state(this, |_, state| state.copied());
+        with_state(this, |_, state| state.copied_between(before, after));
     } else {
         list.defer_copy(to, from, len);
     }
@@ -1794,9 +1798,11 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
+        let before = list.shadow_write_seq();
         if list.place_copy(dst as usize, src as usize, len) {
+            let after = list.shadow_write_seq();
             list.mark_gpu_cmd();
-            with_state(this, |_, state| state.copied());
+            with_state(this, |_, state| state.copied_between(before, after));
             return;
         }
         list.defer(move || {

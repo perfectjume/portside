@@ -716,21 +716,25 @@ pub(super) fn record_on_list(
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
     if crate::host::barrier_batch_on() {
+        let mut waited = None;
         if waits {
             if list.enhanced_barriers_on() {
                 let (sync_before, sync_after, access_before, access_after) =
                     super::pre_sync_tuple(pre_sync);
-                list.request_enhanced_global(sync_before, sync_after, access_before, access_after);
+                waited = Some(list.request_enhanced_global(sync_before, sync_after, access_before, access_after));
             } else {
+                waited = Some(list.uav_dirty());
                 list.request_uav_barrier(None);
             }
         }
+        super::note_pass(true, pre_sync, waited, need_pre);
         if need_pre {
             list.queue_transition(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         }
         list.before_gpu_work();
     } else {
         list.before_gpu_work();
+        super::note_pass(true, pre_sync, waits.then_some(true), need_pre);
         if waits && need_pre {
             let pre = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             // SAFETY: an open list; live `dst` in state `before`.

@@ -50,6 +50,64 @@ pub(crate) mod merge;
 #[allow(dead_code)]
 pub(crate) const BUDGET: u32 = 1 << 27;
 
+/// The clamp passes since the last frame line ([`merge::line`]) and what
+/// came before each on the card, by [`Pass`]: passes of the batched clamp
+/// and of one execution's (or a window's) records; the waits recorded
+/// before them by kind (`All`; `Stages` with `COPY`; `Stages`;
+/// `BudgetOnly`) and those left out (all they would wait for was waited
+/// for); the scratch buffer moved back to unordered access first; and the
+/// passes with either before them (a wait of the card's: a drain).
+static PASSES: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// The counters of [`PASSES`].
+#[derive(Clone, Copy)]
+enum Pass {
+    Batched,
+    Alone,
+    WaitAll,
+    WaitCopy,
+    WaitStages,
+    WaitBudget,
+    WaitLeftOut,
+    Moved,
+    Drained,
+}
+
+/// Counts a clamp pass: `batched` or not, the wait `pre` it asked for if
+/// it asked for one and whether that was recorded (`waited`), and whether
+/// its scratch buffer was moved to unordered access before it (`moved`).
+fn note_pass(batched: bool, pre: ClampPreSync, waited: Option<bool>, moved: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let add = |p: Pass| PASSES[p as usize].fetch_add(1, Relaxed);
+    add(if batched { Pass::Batched } else { Pass::Alone });
+    match waited {
+        Some(true) => {
+            let copy = D3D12_BARRIER_SYNC_COPY.0 as u32;
+            add(match pre {
+                ClampPreSync::All => Pass::WaitAll,
+                ClampPreSync::Stages(mask) if mask & copy != 0 => Pass::WaitCopy,
+                ClampPreSync::Stages(_) => Pass::WaitStages,
+                ClampPreSync::BudgetOnly => Pass::WaitBudget,
+            });
+        }
+        Some(false) => {
+            add(Pass::WaitLeftOut);
+        }
+        None => {}
+    }
+    if moved {
+        add(Pass::Moved);
+    }
+    if moved || waited == Some(true) {
+        add(Pass::Drained);
+    }
+}
+
+/// [`PASSES`] since the last call, zeroed.
+pub(crate) fn take_passes() -> [u64; 9] {
+    PASSES.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
@@ -768,20 +826,23 @@ fn record_clamp_inner(
     );
     if let Some(list) = host_list {
         if crate::host::barrier_batch_on() {
+            let mut waited = None;
             if waits {
                 if list.enhanced_barriers_on() {
                     let (sync_before, sync_after, access_before, access_after) =
                         pre_sync_tuple(pre_sync);
-                    list.request_enhanced_global(
+                    waited = Some(list.request_enhanced_global(
                         sync_before,
                         sync_after,
                         access_before,
                         access_after,
-                    );
+                    ));
                 } else {
+                    waited = Some(list.uav_dirty());
                     list.request_uav_barrier(None);
                 }
             }
+            note_pass(false, pre_sync, waited, need_pre);
             if need_pre {
                 list.queue_transition(transition(
                     dst,
@@ -792,6 +853,7 @@ fn record_clamp_inner(
             list.before_gpu_work();
         } else {
             list.before_gpu_work();
+            note_pass(false, pre_sync, waits.then_some(true), need_pre);
             if waits && need_pre {
                 let pre = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 // SAFETY: an open list; live `dst` in state `before`.

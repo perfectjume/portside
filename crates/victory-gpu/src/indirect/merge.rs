@@ -1437,6 +1437,8 @@ fn drain_shards(shards: &[CounterShard]) -> [u64; 15] {
 /// The frame line of the joining: per frame of the last `frames`.
 pub(crate) fn line(frames: f64) {
     let totals = drain_shards(&SHARDS);
+    // The clamp passes (`crate::indirect::note_pass`), per frame.
+    let passes = crate::indirect::take_passes().map(|n| n as f64 / frames);
     let [
         joins,
         joins_multi,
@@ -1475,14 +1477,33 @@ pub(crate) fn line(frames: f64) {
         1 => "single",
         _ => "multi",
     };
+    let [
+        batched,
+        lone,
+        wait_all,
+        wait_copy,
+        wait_stages,
+        wait_budget,
+        left_out,
+        moved,
+        drained,
+    ] = passes;
     tracing::info!(
         "indirect executions per frame: {all:.0}, {joins:.0} same-root + {joins_multi:.0} multi-arg candidates \
          (VICTORY_INDIRECT_MERGE={}: {state}), {joined_same:.0} joined-same + {joined_multi:.0} joined-multi; \
          of the others {first:.0} first, {between:.0} between, {counted:.0} counted, {alone:.0} alone, \
          {differs:.0} differs, {clamped:.0} clamped, {rebound_heaps_ia:.0} rebound(heaps/ia), \
          {rebound_tabled:.0} rebound(tabled-view), {rebound_not_multi:.0} rebound(not-multi), \
-         {unsettled:.0} unsettled, {apart:.0} apart",
-        mode()
+         {unsettled:.0} unsettled, {apart:.0} apart; \
+         clamps {:.1} ({batched:.1} batched + {lone:.1} alone), {drained:.1} with a drain before \
+         (waits {:.1}: {wait_all:.1} all, {wait_copy:.1} with copies, {wait_stages:.1} by stage, \
+         {wait_budget:.1} budget; {left_out:.1} waits left out; {moved:.1} scratch moves) \
+         (VICTORY_CLAMP_COPY_SYNCED={}, VICTORY_CLAMP_FRESH={})",
+        mode(),
+        batched + lone,
+        wait_all + wait_copy + wait_stages + wait_budget,
+        u8::from(crate::draw::copies_synced()),
+        u8::from(crate::host::batch_fresh()),
     );
 }
 
