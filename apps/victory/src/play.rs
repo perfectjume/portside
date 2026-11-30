@@ -1343,7 +1343,7 @@ mod tests {
         assert_eq!(get(&s, "VICTORY_PLACED_READS"), None);
         assert_eq!(get(&s, "VICTORY_PLACED_ORDER"), None);
         assert_eq!(get(&s, "VICTORY_JOIN_PARTS"), Some("16"));
-        assert_eq!(get(&s, "VICTORY_JOIN_LISTS"), Some("96"));
+        assert_eq!(get(&s, "VICTORY_JOIN_LISTS"), Some("192"));
         assert_eq!(get(&s, "VICTORY_AHEAD_GAP_KB"), Some("256"));
 
         let mut o = options();
