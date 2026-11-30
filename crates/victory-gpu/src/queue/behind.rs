@@ -2192,6 +2192,27 @@ pub(super) fn present(
     if let Some(lag) = present_gpu_lag() {
         wait_card_behind(asked, lag);
     }
+    // `VICTORY_STALL_EVERY` (tests): a frame-rate drop on purpose.
+    if let Some((every, ms)) = stall_every()
+        && asked.is_multiple_of(every)
+    {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+/// `VICTORY_STALL_EVERY=<n>:<ms>` (tests; unset: off): every `n`th present of the title's holds its
+/// thread `ms` milliseconds after the present was handed on, as a frame that took that much longer on
+/// the CPU would, to see what a frame-rate drop does (characters' glitches were reported right after
+/// drops, 2026-11-30).
+fn stall_every() -> Option<(u64, u64)> {
+    static STALL: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *STALL.get_or_init(|| {
+        let v = std::env::var("VICTORY_STALL_EVERY").ok()?;
+        let (n, ms) = v.split_once(':')?;
+        let stall = (n.trim().parse::<u64>().ok()?.max(1), ms.trim().parse::<u64>().ok()?.min(500));
+        tracing::info!(every = stall.0, ms = stall.1, "a stall every so many presents (VICTORY_STALL_EVERY)");
+        Some(stall)
+    })
 }
 
 /// `VICTORY_PRESENT_GPU_LAG=<k>`: the title's present of frame `n` returns only once the card
