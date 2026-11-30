@@ -349,9 +349,19 @@ pub(super) fn sample() -> Option<PadState> {
     let mut pid = 0;
     // SAFETY: `pid` is a valid stack out-parameter.
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
+    // Scripted keys (a benchmark driver, `VICTORY_KEYS_FILE`) press their bound buttons
+    // with or without focus; a real key still needs the game's window in front.
+    let scripted = super::scripted_keys();
     if hwnd.is_null() || pid != std::process::id() {
         m.deactivate();
-        return Some(PadState::default());
+        return Some(PadState {
+            buttons: b
+                .buttons
+                .iter()
+                .filter(|(vk, _)| scripted.contains(vk))
+                .fold(0, |v, (_, bit)| v | bit),
+            ..PadState::default()
+        });
     }
     if m.window != hwnd as usize {
         m.window = hwnd as usize;
@@ -420,7 +430,7 @@ pub(super) fn sample() -> Option<PadState> {
         );
         m.last = Some(now);
     }
-    let held = super::is_key_down;
+    let held = |vk: u8| super::is_key_down(vk) || scripted.contains(&vk);
     let axes = b
         .axes
         .each_ref()
