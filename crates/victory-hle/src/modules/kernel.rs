@@ -605,7 +605,11 @@ fn affinity_order() -> &'static [u8] {
         if std::env::var_os("VICTORY_AFFINITY_REMAP").is_some_and(|v| v == "0") {
             return Vec::new();
         }
-        let fast_only = !std::env::var_os("VICTORY_FAST_CORES").is_some_and(|v| v == "0");
+        // `VICTORY_AFFINITY_ECORES=1`: the title's cores past the P-cores' first threads go to
+        // E-cores before the P-cores' second threads (which carry the first eight already),
+        // while the process stays steered to the fast cores.
+        let fast_only = !std::env::var_os("VICTORY_FAST_CORES").is_some_and(|v| v == "0")
+            && !std::env::var_os("VICTORY_AFFINITY_ECORES").is_some_and(|v| v == "1");
         let cpus = host::group0_cpu_topology();
         let order = build_pcore_order(&cpus, fast_only);
         if !order.is_empty() {
