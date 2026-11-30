@@ -2138,7 +2138,12 @@ fn workers() -> &'static Workers {
                 // Keep the primary 5 helpers on fast P-cores and allow overflow
                 // workers onto all cores so spin-hot wide helpers don't starve
                 // title threads + victory-submit on hybrid 8P+16E CPUs.
-                if i < 5 {
+                // (`VICTORY_WIDE_FAST=<n>`: how many of them, 5 by default.)
+                static FAST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let fast = *FAST.get_or_init(|| {
+                    std::env::var("VICTORY_WIDE_FAST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5)
+                });
+                if i < fast {
                     crate::cores::keep_helper_on_fast_cores("victory-wide");
                 } else {
                     crate::cores::keep_on_all_cores("victory-wide");
