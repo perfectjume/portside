@@ -180,11 +180,53 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
+/// Whether the bytes a submission sends up are taken out of the CPU sides
+/// by the kept threads while the submitting thread goes on with the
+/// submission (`VICTORY_SEND_ASYNC`, read here once; on by default, `0`: the
+/// submitting thread takes them with the helpers and waits, as before).
+///
+/// [`take`] lays out where every run goes in the submission's memory
+/// first; the lists that copy from there need only that, not the bytes. So
+/// the bytes are copied meanwhile, and the submitting thread records the
+/// lists, plans the compare and so on, then helps with what is left and
+/// waits ([`Memory::taken`]) before the first thing that may write a CPU side
+/// again (`Host::submit`: the references of copies at their place in the
+/// lists) and before the lists go to the card. The same bytes are taken: the
+/// ranges are the dirty lists' at the moment they were taken
+/// (`crate::shadow::card_dirty`), which nothing writes in between: the
+/// refreshes of this submission are done and the next one's begin after it
+/// is sent (the submission lock), and the landings leave them alone (they
+/// are noted as sent with this submission's number, `SentRuns::near`). What
+/// the card is given, and in what order, is the same.
+///
+/// The frame's first submission takes most of a frame's 15-20 MB (0.7 ms in
+/// a timeline of the release build, where recording its list took 0.5).
+fn async_take() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_ASYNC").is_none_or(|v| v != "0"))
+}
+
 /// Memory a submission's sends come from, mapped.
 pub(super) struct Memory {
+    /// With [`async_take`]: the copying of the bytes into it, not waited for
+    /// yet. (First, so that a drop waits for it before the buffer goes.)
+    taking: Option<crate::shadow::WideBegun>,
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+}
+
+impl Memory {
+    /// The bytes [`take`] put in are all there (with [`async_take`] it waits
+    /// for them, helping with what is left; else nothing to do).
+    pub(super) fn taken(&mut self) {
+        if let Some(taking) = self.taking.take() {
+            let began = std::time::Instant::now();
+            let _waiting = crate::timeline::span("copies in the card's memory: taken, waited for");
+            taking.finish();
+            STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -228,6 +270,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
+        taking: None,
         buffer,
         data: data as usize,
         size,
@@ -235,7 +278,9 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+pub(super) fn give_back(mut memory: Memory) {
+    // (Waited for before the lists went to the card: nothing left.)
+    memory.taken();
     let mut evicted = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -256,7 +301,9 @@ pub(super) fn give_back(memory: Memory) {
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
-/// microseconds of taking them out of the CPU sides.
+/// microseconds of taking them out of the CPU sides (the submitting thread's:
+/// with [`async_take`] its laying out and starting, and its wait at
+/// [`Memory::taken`]).
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
@@ -510,30 +557,39 @@ unsafe fn pack_pairs_scalar(from: usize, ranges: &[(usize, usize)], mut to: *mut
     }
 }
 
-/// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<[(usize, usize)]>)]) -> Option<Own> {
-    let began = std::time::Instant::now();
-    pass(host)?;
-    TAKE_SCRATCH.with_borrow_mut(|scratch| {
-        let TakeScratch {
-            short_runs,
-            jobs,
-            chunk_spans,
-        } = scratch;
-        short_runs.clear();
-        jobs.clear();
-        // Single pass per copy partitioning long runs (256 KiB `Move` chunks) and
-        // short pair-scattered runs (word-budgeted `Pack` chunks) into ONE unified
-        // job list, with 64-byte WC cache-line alignment for every run and pair stream.
+/// What [`lay_out`] found: per copy its sends, the bytes of the memory they
+/// take, and the bytes moved, the runs moved and the words stored.
+struct Layout {
+    copies: Vec<Copy>,
+    at: u64,
+    moved_bytes: u64,
+    moved_runs: u64,
+    scatter_words: u64,
+}
+
+/// Lays out the sends of `dirty` (each copy's CPU side, where it is, and its
+/// changed ranges, in order) in a submission's memory, and the work that
+/// fills it into `scratch` (`jobs`, with `short_runs`): a single pass per
+/// copy partitioning long runs (256 KiB `Move` chunks) and short
+/// pair-scattered runs (word-budgeted `Pack` chunks) into ONE unified job
+/// list, with 64-byte WC cache-line alignment for every run and pair stream.
+fn lay_out<'a>(dirty: impl ExactSizeIterator<Item = (usize, &'a [(usize, usize)])>, scratch: &mut TakeScratch) -> Layout {
+    let TakeScratch {
+        short_runs,
+        jobs,
+        chunk_spans,
+    } = scratch;
+    short_runs.clear();
+    jobs.clear();
+    {
         let mut at = 0u64;
         let mut copies = Vec::with_capacity(dirty.len());
         let mut moved_bytes = 0u64;
         let mut moved_runs = 0u64;
         let mut total_scatter_words = 0u64;
-        for (shadow, ranges) in dirty {
+        for (from, ranges) in dirty {
             let mut runs = Vec::new();
             let mut copy_words = 0usize;
-            let from = shadow.card_data() as usize;
             let short_start = short_runs.len();
             let mut chunk_start = short_start;
             let mut chunk_words = 0usize;
@@ -593,51 +649,138 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc
                 pair_off += words as u64 * 8;
             }
         }
-        if at == 0 {
+        Layout {
+            copies,
+            at,
+            moved_bytes,
+            moved_runs,
+            scatter_words: total_scatter_words,
+        }
+    }
+}
+
+/// Does one of [`lay_out`]'s jobs into memory mapped at `dst_base`.
+///
+/// # Safety
+/// `job` and `short_runs` are of one [`lay_out`]; the copies' CPU sides it
+/// reads are live, and `dst_base` maps at least the layout's bytes. Jobs of
+/// one layout write apart from one another.
+unsafe fn run_job(job: &SendJob, short_runs: &[(usize, usize)], dst_base: usize, has_avx2: bool) {
+    match *job {
+        SendJob::Pack {
+            from,
+            run_start,
+            run_end,
+            pair_off,
+        } => {
+            let to = (dst_base + pair_off as usize) as *mut [u32; 2];
+            let ranges = &short_runs[run_start..run_end];
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 {
+                // SAFETY: AVX2 verified; source & destination are valid and disjoint per job.
+                unsafe { pack_pairs_avx2(from, ranges, to) };
+                return;
+            }
+            let _ = has_avx2;
+            // SAFETY: source & destination are valid and disjoint per job.
+            unsafe { pack_pairs_scalar(from, ranges, to) };
+        }
+        SendJob::Move { src, dst_off, len } => {
+            // SAFETY: source lies inside the shadow's CPU staging mapping and destination
+            // lies inside `memory`, strictly disjoint across all jobs.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src as *const u8, (dst_base + dst_off as usize) as *mut u8, len);
+            }
+        }
+    }
+}
+
+/// How [`fill`] fills the memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fill {
+    /// On this thread.
+    Here,
+    /// On the kept threads and this one, waited for.
+    Wide,
+    /// On the kept threads, not waited for ([`async_take`]).
+    Begun,
+}
+
+/// How a layout of `jobs` jobs and `bytes` bytes is filled.
+fn fill_of(jobs: usize, bytes: u64, begin: bool) -> Fill {
+    if jobs <= 1 || bytes < INLINE_BYTES {
+        Fill::Here
+    } else if begin {
+        Fill::Begun
+    } else {
+        Fill::Wide
+    }
+}
+
+/// Fills memory mapped at `dst_base` with what `scratch` was laid out with
+/// ([`lay_out`], `bytes` bytes); with [`Fill::Begun`] what is to be waited
+/// for before the bytes are read or the copies' CPU sides written again.
+///
+/// # Safety
+/// As [`run_job`], until the work returned is done.
+unsafe fn fill(scratch: &mut TakeScratch, dst_base: usize, bytes: u64, begin: bool) -> Option<crate::shadow::WideBegun> {
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_avx2 = false;
+    match fill_of(scratch.jobs.len(), bytes, begin) {
+        Fill::Here => {
+            for job in &scratch.jobs {
+                // SAFETY: the caller's.
+                unsafe { run_job(job, &scratch.short_runs, dst_base, has_avx2) };
+            }
+            None
+        }
+        Fill::Wide => {
+            let (jobs, short_runs) = (&scratch.jobs, &scratch.short_runs);
+            // SAFETY: the caller's.
+            crate::shadow::wide_each_ref(jobs.len(), &|i| unsafe { run_job(&jobs[i], short_runs, dst_base, has_avx2) });
+            None
+        }
+        Fill::Begun => {
+            // The work owns its jobs (fresh ones of the same room stay for
+            // the next layout).
+            let (jobs_room, short_room) = (scratch.jobs.capacity(), scratch.short_runs.capacity());
+            let jobs = std::mem::replace(&mut scratch.jobs, Vec::with_capacity(jobs_room));
+            let short_runs = std::mem::replace(&mut scratch.short_runs, Vec::with_capacity(short_room));
+            let n = jobs.len();
+            Some(crate::shadow::wide_begin(
+                n,
+                // SAFETY: the caller's.
+                Box::new(move |i| unsafe { run_job(&jobs[i], &short_runs, dst_base, has_avx2) }),
+            ))
+        }
+    }
+}
+
+/// Takes what `dirty` sends up out of the CPU sides: with [`async_take`]
+/// begun, and waited for at [`Memory::taken`].
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<[(usize, usize)]>)]) -> Option<Own> {
+    let began = std::time::Instant::now();
+    pass(host)?;
+    TAKE_SCRATCH.with_borrow_mut(|scratch| {
+        let layout = lay_out(dirty.iter().map(|(shadow, ranges)| (shadow.card_data() as usize, &ranges[..])), scratch);
+        if layout.at == 0 {
             return None;
         }
-        let memory = memory(host, at)?;
-        #[cfg(target_arch = "x86_64")]
-        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
-        let dst_base = memory.data;
-        let jobs_slice = jobs.as_slice();
-        let short_slice = short_runs.as_slice();
-        let exec = |i: usize| match jobs_slice[i] {
-            SendJob::Pack {
-                from,
-                run_start,
-                run_end,
-                pair_off,
-            } => {
-                let to = (dst_base + pair_off as usize) as *mut [u32; 2];
-                let ranges = &short_slice[run_start..run_end];
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2 {
-                    // SAFETY: AVX2 verified; source & destination are valid and disjoint per job.
-                    unsafe { pack_pairs_avx2(from, ranges, to) };
-                    return;
-                }
-                // SAFETY: source & destination are valid and disjoint per job.
-                unsafe { pack_pairs_scalar(from, ranges, to) };
-            }
-            SendJob::Move { src, dst_off, len } => {
-                // SAFETY: source lies inside the shadow's CPU staging mapping and destination
-                // lies inside `memory`, strictly disjoint across all jobs.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src as *const u8, (dst_base + dst_off as usize) as *mut u8, len);
-                }
-            }
-        };
-        if jobs_slice.len() <= 1 || at < INLINE_BYTES {
-            (0..jobs_slice.len()).for_each(exec);
-        } else {
-            crate::shadow::wide_each_ref(jobs_slice.len(), &exec);
-        }
-        STATS[0].fetch_add(moved_bytes, Ordering::Relaxed);
-        STATS[1].fetch_add(moved_runs, Ordering::Relaxed);
-        STATS[2].fetch_add(total_scatter_words, Ordering::Relaxed);
+        let mut memory = memory(host, layout.at)?;
+        // SAFETY: the copies of `dirty` are kept alive by the caller until
+        // the memory is waited for (`CardPlan`: the memory goes first), and
+        // `memory` maps `layout.at` bytes.
+        memory.taking = unsafe { fill(scratch, memory.data, layout.at, async_take()) };
+        STATS[0].fetch_add(layout.moved_bytes, Ordering::Relaxed);
+        STATS[1].fetch_add(layout.moved_runs, Ordering::Relaxed);
+        STATS[2].fetch_add(layout.scatter_words, Ordering::Relaxed);
         STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-        Some(Own { memory, copies })
+        Some(Own {
+            memory,
+            copies: layout.copies,
+        })
     })
 }
 
@@ -1206,6 +1349,128 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// What [`super::lay_out`] lays out, filled on this thread, on the kept
+    /// threads waited for, and begun on them and waited for later
+    /// (`VICTORY_SEND_ASYNC`): the same bytes every way, and each copy's runs
+    /// and pairs hold its CPU side's bytes at its ranges.
+    #[test]
+    fn taking_begun_puts_the_same_bytes_as_taking_waited_for() {
+        use super::{Fill, Layout, TakeScratch, fill, fill_of, lay_out, run_job};
+        // Three CPU sides, one of them with a run longer than a `Move` chunk.
+        let sizes = [3usize << 20, 64 << 10, 700 << 10];
+        let sides: Vec<Vec<u8>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(k, &n)| (0..n).map(|i| (i.wrapping_mul(2654435761) >> (k + 3)) as u8 ^ (i >> 11) as u8).collect())
+            .collect();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        // Per side its ranges in order, apart: short aligned ones (pairs),
+        // short unaligned and long ones (moves), one of 2.5 MiB.
+        let mut ranges: Vec<Vec<(usize, usize)>> = Vec::new();
+        for (k, &n) in sizes.iter().enumerate() {
+            let mut rs = Vec::new();
+            let mut at = 0usize;
+            if k == 0 {
+                rs.push((4096, 4096 + (5 << 19)));
+                at = 4096 + (5 << 19) + 64;
+            }
+            while at + 9000 < n {
+                let len = match next() % 4 {
+                    0 => 4 * (1 + next() % 64),
+                    1 => 1 + next() % 255,
+                    2 => 4 * (65 + next() % 2000),
+                    _ => 4 * (1 + next() % 8),
+                };
+                let a = at + (next() % 64) * 4 + (next() % 2) * (next() % 4);
+                rs.push((a, a + len));
+                at = a + len + 4 + (next() % 512);
+            }
+            ranges.push(rs);
+        }
+        let dirty = || sides.iter().zip(&ranges).map(|(side, rs)| (side.as_ptr() as usize, rs.as_slice()));
+        let lay = |scratch: &mut TakeScratch| -> Layout { lay_out(dirty(), scratch) };
+        let mut scratch = TakeScratch::default();
+        let layout = lay(&mut scratch);
+        assert!(layout.at >= super::INLINE_BYTES && scratch.jobs.len() > 1);
+        assert_eq!(fill_of(scratch.jobs.len(), layout.at, true), Fill::Begun);
+        assert_eq!(fill_of(scratch.jobs.len(), layout.at, false), Fill::Wide);
+        assert_eq!(fill_of(1, layout.at, true), Fill::Here);
+        assert_eq!(fill_of(scratch.jobs.len(), super::INLINE_BYTES - 1, true), Fill::Here);
+        let lines = (layout.at as usize).div_ceil(64);
+        let fresh = || vec![super::PairLine([[0xA5A5_A5A5; 2]; 8]); lines];
+        let bytes_of = |mem: &[super::PairLine]| -> Vec<u8> {
+            // SAFETY: plain data of `lines * 64` bytes.
+            unsafe { std::slice::from_raw_parts(mem.as_ptr().cast::<u8>(), layout.at as usize) }.to_vec()
+        };
+        // On this thread.
+        let mut here = fresh();
+        let base = here.as_mut_ptr() as usize;
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2 = false;
+        for job in &scratch.jobs {
+            // SAFETY: the sides live; `here` holds the layout's bytes.
+            unsafe { run_job(job, &scratch.short_runs, base, avx2) };
+        }
+        let here = bytes_of(&here);
+        // The layout itself: each copy's runs and pairs.
+        for ((side, rs), copy) in sides.iter().zip(&ranges).zip(&layout.copies) {
+            let mut moved = copy.runs.iter();
+            let mut pairs = Vec::new();
+            for &(a, b) in rs {
+                if super::short(a, b - a) {
+                    for off in (a..b).step_by(4) {
+                        pairs.push((off as u32, u32::from_le_bytes(side[off..off + 4].try_into().unwrap())));
+                    }
+                } else {
+                    let &(at, mem, len) = moved.next().expect("a run moved");
+                    assert_eq!((at, len), (a, b - a));
+                    assert!(mem.is_multiple_of(64));
+                    assert_eq!(&here[mem as usize..mem as usize + len], &side[a..b]);
+                }
+            }
+            assert!(moved.next().is_none());
+            assert_eq!(copy.pairs.1 as usize, pairs.len());
+            assert!(copy.pairs.0.is_multiple_of(64));
+            for (i, &(off, word)) in pairs.iter().enumerate() {
+                let at = copy.pairs.0 as usize + i * 8;
+                let got = (
+                    u32::from_le_bytes(here[at..at + 4].try_into().unwrap()),
+                    u32::from_le_bytes(here[at + 4..at + 8].try_into().unwrap()),
+                );
+                assert_eq!(got, (off, word), "pair {i}");
+            }
+        }
+        // On the kept threads, waited for; and begun, the scratch then
+        // laid out anew while the work runs, and waited for.
+        for begin in [false, true] {
+            let mut scratch = TakeScratch::default();
+            let again = lay(&mut scratch);
+            assert_eq!(again.at, layout.at);
+            let mut mem = fresh();
+            let base = mem.as_mut_ptr() as usize;
+            // SAFETY: as above; waited for below, before `mem` is read.
+            let begun = unsafe { fill(&mut scratch, base, again.at, begin) };
+            assert_eq!(begun.is_some(), begin);
+            if begin {
+                assert!(scratch.jobs.is_empty() && scratch.short_runs.is_empty());
+                let other = lay(&mut scratch);
+                assert_eq!(other.at, layout.at);
+            }
+            if let Some(begun) = begun {
+                begun.finish();
+            }
+            assert!(bytes_of(&mem) == here, "begun: {begin}");
         }
     }
 

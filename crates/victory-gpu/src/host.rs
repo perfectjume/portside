@@ -4490,6 +4490,10 @@ impl CardPlan {
 
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
+    /// With [`send`]: the memory its sends come from. (First: dropped first,
+    /// so that bytes still being taken into it, `send::Memory::taken`, are
+    /// waited for before the copies in `_synced` they come from may go.)
+    sends: Option<send::Memory>,
     /// Host queue (`Direct` or `Compute`) this plan's `sync`/`check` lists and
     /// `differs_gpu`/`differs_cpu` slice belong to.
     engine: two_queues::Engine,
@@ -4514,8 +4518,6 @@ struct CardPlan {
     sent_as: u64,
     /// With [`upcheck`]: the look at what it sent up.
     looks: Option<upcheck::Looks>,
-    /// With [`send`]: the memory its sends come from.
-    sends: Option<send::Memory>,
     /// Shared title descriptor heaps bound by `CardBatch` during this plan,
     /// kept alive until `card_done` even if the title destroys its heap mid-flight.
     _desc_heaps: [Option<ID3D12DescriptorHeap>; 2],
@@ -7209,7 +7211,7 @@ impl Host {
         let compute = engine == two_queues::Engine::Compute;
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let mut declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
@@ -7230,6 +7232,15 @@ impl Host {
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
+        // The bytes as they are now, whatever later submissions put there:
+        // first, so that with `send::async_take` the kept threads copy them
+        // while this thread plans and records below (waited for in
+        // `Host::submit`, before a CPU side is written again). Nothing here
+        // writes the ranges taken. (Declared after `dirty`: dropped before
+        // the copies it reads from.)
+        let taking = crate::timeline::span("copies in the card's memory: taken");
+        let own = if send::own() && !dirty.is_empty() { send::take(self, &dirty) } else { None };
+        taking.end();
         if let Some(batch) = work.batch.as_mut() {
             batch.refresh_shared_tail(&self.device);
         }
@@ -7259,11 +7270,11 @@ impl Host {
         let differs_bytes = work.differs_cpu[eng].2;
         let mut plan_ranges: Vec<CardRange> = Vec::new();
         let mut check_passes: Vec<(Arc<crate::shadow::Shadow>, crate::shadow::CardSpan, u32, u32)> = Vec::new();
-        for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
+        for (shadow, ranges) in &mut declared {
+            // (In place: the copy is this function's own.)
+            ranges.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
+            for &(from, to) in ranges.iter() {
                 match spans.last_mut() {
                     Some(last) if from <= last.1 => last.1 = last.1.max(to),
                     _ => spans.push((from, to)),
@@ -7377,10 +7388,6 @@ impl Host {
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut sync_cmd: Option<ID3D12CommandList> = None;
         let mut looks = None;
-        // The bytes as they are now, whatever later submissions put there.
-        let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() && !dirty.is_empty() { send::take(self, &dirty) } else { None };
-        taking.end();
         if let Some(batch) = work.batch.as_mut() {
             batch.reclaim_free_descs();
         }
@@ -9874,7 +9881,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = batch.take_declared();
-        let card = self.card_before(&declared, &picked, flown, actual_engine);
+        let mut card = self.card_before(&declared, &picked, flown, actual_engine);
         let placement = if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             if two_queues::real() && self.has_compute() {
@@ -9924,6 +9931,12 @@ impl Host {
             // SAFETY: our Direct queue and fence under `self.submitted`.
             let _ = unsafe { self.queue.Signal(&self.fence, submitted[0]) };
             CARD_TARGET[0].fetch_max(submitted[0], Ordering::Release);
+        }
+        // The bytes the sends take are all in (`send::async_take`: the kept
+        // threads copied them while the lists were recorded): from here on
+        // CPU sides are written again, and the lists go to the card.
+        if let Some(sends) = card.as_mut().and_then(|c| c.sends.as_mut()) {
+            sends.taken();
         }
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
