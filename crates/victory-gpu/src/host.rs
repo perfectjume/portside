@@ -4179,7 +4179,7 @@ impl CardBatch {
 
 /// Packs one 16-byte `WorkItem` (`uint4`) for [`CARD_BATCH_COMPARE`].
 #[inline]
-fn pack_card_batch_item(piece: u32, buf_idx: u32, skew: u32, size: u32, out_slot: u32, mode: u32) -> [u32; 4] {
+pub(crate) fn pack_card_batch_item(piece: u32, buf_idx: u32, skew: u32, size: u32, out_slot: u32, mode: u32) -> [u32; 4] {
     [piece, (buf_idx << 16) | (skew & 0xFFFF), size, (out_slot << 2) | (mode & 3)]
 }
 
@@ -4221,8 +4221,14 @@ struct CardWork {
     /// `CopyBufferRegion` into `differs_cpu[eng]` at the end of `check`.
     differs_gpu: [ID3D12Resource; 2],
     /// Per-engine persistently-mapped `READBACK`-heap mirror of `differs_gpu`:
-    /// `(buffer, cpu_ptr, bytes)`.
+    /// `(buffer, cpu_ptr, bytes)`. With `results_mapped[eng]` the same
+    /// buffer as `differs_gpu[eng]`, in PC memory, which the compare stores
+    /// into itself.
     differs_cpu: [(ID3D12Resource, usize, u64); 2],
+    /// Per engine: the compare stores its results straight into
+    /// `differs_cpu` ([`card_results_mapped`]), and `check` ends with it (no
+    /// barrier, no copy).
+    results_mapped: [bool; 2],
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
     /// Per-engine dwords of `differs` taken by plans whose results were not read yet.
@@ -4254,6 +4260,10 @@ static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 /// those steps.
 pub(crate) const CARD_COMPARE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+// Loads at once (`card_compare_source`, `VICTORY_CARD_HASH_LOADS`).
+#ifndef CARD_LOADS
+#define CARD_LOADS 8
+#endif
 cbuffer Span : register(b0) {
     uint first;    // the first piece
     uint skew;     // where the copy starts in its piece 0
@@ -4279,6 +4289,24 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     hi = (hi + 15u) & ~15u;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
     uint at = lo + thread * 16u;
+#if CARD_LOADS >= 16
+    // `CARD_LOADS` loads at once: the same 16 bytes folded in the same
+    // order as by the loops below (which take what is left), so the same
+    // hash, with fewer waits for memory one after the other.
+    [loop]
+    for (; at + ((uint)CARD_LOADS - 1u) * 1024u < hi; at += (uint)CARD_LOADS * 1024u) {
+        uint4 w[CARD_LOADS];
+        [unroll]
+        for (uint i = 0u; i < (uint)CARD_LOADS; i++) {
+            w[i] = now.Load4(at + i * 1024u);
+        }
+        [unroll]
+        for (uint j = 0u; j < (uint)CARD_LOADS; j++) {
+            h = (h ^ w[j]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }
+    }
+#endif
     // Eight loads at once: one after the other, each waits for memory.
     [loop]
     for (; at + 7168u < hi; at += 8192u) {
@@ -4346,8 +4374,12 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 /// `uint4` array and bounded (`8192`) raw SRV (`nows[8192]`) / UAV
 /// (`hashes[8192]`) descriptor tables. Produces bit-identical hashes and
 /// `differs` words to [`CARD_COMPARE`].
-const CARD_BATCH_COMPARE: &str = r#"
+pub(crate) const CARD_BATCH_COMPARE: &str = r#"
 #define RS "RootConstants(num32BitConstants=1, b0), SRV(t0), UAV(u0), DescriptorTable(SRV(t0, space=1, numDescriptors=8192)), DescriptorTable(UAV(u0, space=2, numDescriptors=8192))"
+// Loads at once (`card_compare_source`, `VICTORY_CARD_HASH_LOADS`).
+#ifndef CARD_LOADS
+#define CARD_LOADS 8
+#endif
 cbuffer Batch : register(b0) {
     uint base_item;
 };
@@ -4373,6 +4405,22 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     hi = (hi + 15u) & ~15u;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
     uint at = lo + thread * 16u;
+#if CARD_LOADS >= 16
+    // As in `CARD_COMPARE`: the same bytes in the same order, more at once.
+    [loop]
+    for (; at + ((uint)CARD_LOADS - 1u) * 1024u < hi; at += (uint)CARD_LOADS * 1024u) {
+        uint4 w[CARD_LOADS];
+        [unroll]
+        for (uint i = 0u; i < (uint)CARD_LOADS; i++) {
+            w[i] = nows[buf_idx].Load4(at + i * 1024u);
+        }
+        [unroll]
+        for (uint j = 0u; j < (uint)CARD_LOADS; j++) {
+            h = (h ^ w[j]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }
+    }
+#endif
     [loop]
     for (; at + 7168u < hi; at += 8192u) {
         uint4 v0 = nows[buf_idx].Load4(at + 0u);
@@ -4495,6 +4543,95 @@ fn rehash_runs() -> bool {
 /// card's memory: hash passes after ranges were sent up, the pieces they
 /// hashed, and compare passes after the lists.
 static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Since the last frame-rate line, more of the same passes: `[0]` pieces
+/// the compares hashed (each once, where the frame-rate line's "pieces
+/// compared on the card" counts a piece once per declared range in it),
+/// `[1]` the bytes they read, `[2]` the bytes the hash passes read, `[3]`
+/// barrier calls of `card_before` in the lists ahead of the submissions'
+/// (around the hash passes and giving the copies back; the sends' own,
+/// `send::Own::record`, not counted), `[4]` barriers before compares (each
+/// waits for all the submission's work), `[5]` barriers behind compares,
+/// each with a copy of the results ([`card_results_mapped`]: none).
+static CARD_WORK_COUNTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Whether the compare's results are stored straight into PC memory the
+/// CPU has mapped (`VICTORY_CARD_RESULTS_MAPPED`, read once, here; on by
+/// default, `0`: as before).
+///
+/// Before, the compare stored them in the card's memory, and its list ended
+/// with a barrier (the compare's stores to be done: the queue drained once
+/// more) and a copy of the plan's dwords into a readback buffer: per compare
+/// pass (5 to 6 a frame) one more drain and one more command after it. Now
+/// the compare's one dword per piece goes over the bus (a few hundred a
+/// pass) and the list ends with the compare. The CPU reads them where it
+/// read the copy, after the same fence: the end of the submission, which
+/// waits for the compare's stores as it waited for the copy's (the copies
+/// in PC memory that shaders write are read so). Each dword is stored by
+/// the same pass with the same value, in the same ring of dwords as before:
+/// what is flagged, and so fetched, is what was.
+fn card_results_mapped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_RESULTS_MAPPED").is_none_or(|v| v != "0"))
+}
+
+/// The copy that ends a compare's list, of the plan's result dwords
+/// `[from, to)` into the buffer the CPU maps, as `(offset, bytes)`: none if
+/// the compare stores them there itself (`mapped`), or has stored none.
+fn results_copy(mapped: bool, from: u32, to: u32) -> Option<(u64, u64)> {
+    (!mapped && to > from).then(|| (u64::from(from) * 4, u64::from(to - from) * 4))
+}
+
+/// Loads each of a hash's 64 threads has on their way at once in the passes
+/// over copies in the card's memory (`VICTORY_CARD_HASH_LOADS`: 8, 16 or
+/// 32; read once, here; 16 by default, 8 as before).
+///
+/// A thread folds 64 loads of 16 bytes of a piece into its hash, one after
+/// the other; 8 at once made 8 waits for memory one after the other per
+/// piece. A pass has a group per piece, and few pieces (a compare some 110,
+/// a hash pass some 35): about a group per SM, so the pass lasts those
+/// waits. 16 at once make 4 of them; 32 make 2, at some 130 registers a
+/// thread. A thread folds the same bytes in the same order as before (the
+/// wide loop first, the 8-wide one and single loads the rest): the same
+/// hash, bit for bit (`warp_card_compare_wide_loads_hash_as_before`), and
+/// so the same flags and stored hashes.
+fn card_hash_loads() -> u32 {
+    static LOADS: OnceLock<u32> = OnceLock::new();
+    *LOADS.get_or_init(|| parse_card_hash_loads(std::env::var("VICTORY_CARD_HASH_LOADS").ok().as_deref()))
+}
+
+fn parse_card_hash_loads(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("8") => 8,
+        Some("32") => 32,
+        _ => 16,
+    }
+}
+
+/// `source` ([`CARD_COMPARE`] or [`CARD_BATCH_COMPARE`]) with `loads` loads
+/// at once ([`card_hash_loads`]; 8: the source as it is).
+pub(crate) fn card_compare_source(source: &str, loads: u32) -> String {
+    format!("#define CARD_LOADS {loads}\n{source}")
+}
+
+/// The bytes the hash of piece `piece` of `shadow` reads (`CARD_COMPARE`'s
+/// `lo..hi`), for [`CARD_WORK_COUNTS`].
+fn card_hashed_bytes(shadow: &crate::shadow::Shadow, piece: u32) -> u64 {
+    let (lo, hi) = shadow.card_hashed(piece);
+    hi.saturating_sub(lo) as u64
+}
+
+/// As [`card_hashed_bytes`] for the `pieces` pieces from `first` on, which
+/// lie one after the other: from the first's start to the last's end (each
+/// piece's ends widened to 16 bytes, so within 16 bytes a piece).
+fn card_hashed_run_bytes(shadow: &crate::shadow::Shadow, first: u32, pieces: u32) -> u64 {
+    if pieces == 0 {
+        return 0;
+    }
+    let (lo, _) = shadow.card_hashed(first);
+    let (_, hi) = shadow.card_hashed(first + pieces - 1);
+    hi.saturating_sub(lo) as u64
+}
 
 /// Whether what shaders wrote to copies in the card's memory is merged
 /// into title memory on several threads (`VICTORY_WIDE_MERGE=1`; off by
@@ -7106,13 +7243,14 @@ impl Host {
     fn make_card_batch(&self) -> windows::core::Result<CardBatch> {
         use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let source = card_compare_source(CARD_BATCH_COMPARE, card_hash_loads());
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
         // SAFETY: source and entry/target strings live through the call; out pointers are ours.
         let compiled = unsafe {
             D3DCompile(
-                CARD_BATCH_COMPARE.as_ptr().cast(),
-                CARD_BATCH_COMPARE.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 windows::core::s!("card batch compare"),
                 None,
                 None,
@@ -7194,13 +7332,14 @@ impl Host {
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
         use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let source = card_compare_source(CARD_COMPARE, card_hash_loads());
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; the out
         // pointer is ours.
         unsafe {
             D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 windows::core::s!("card compare"),
                 None,
                 None,
@@ -7219,9 +7358,19 @@ impl Host {
         // `Dispatch` implicitly promotes to `UNORDERED_ACCESS`, `check` emits
         // ONE narrow Enhanced buffer barrier (`CS/UAV -> COPY/COPY_SOURCE`)
         // before `CopyBufferRegion`, and the buffer implicitly decays back to
-        // `COMMON` at the `ExecuteCommandLists` boundary.
+        // `COMMON` at the `ExecuteCommandLists` boundary. (Not with
+        // `card_results_mapped`, below: no barrier, no copy.)
         const RESULTS: u64 = 1 << 20;
-        let make_differs = |tag: &str| -> windows::core::Result<(ID3D12Resource, (ID3D12Resource, usize, u64))> {
+        // With `card_results_mapped`: one buffer in PC memory, mapped, that
+        // the compare stores into and the CPU reads (`results_mapped`).
+        let make_differs = |tag: &str| -> windows::core::Result<(ID3D12Resource, (ID3D12Resource, usize, u64), bool)> {
+            if card_results_mapped() {
+                if let Some((buffer, data)) = self.shared_buffer_private(RESULTS) {
+                    name(&buffer, || format!("card compare results (mapped, {tag})"));
+                    return Ok((buffer.clone(), (buffer, data as usize, RESULTS), true));
+                }
+                tracing::warn!(tag, "no mapped buffer for the card compare's results: they are copied back (VICTORY_CARD_RESULTS_MAPPED)");
+            }
             let gpu = self
                 .uav_buffer_in_state(RESULTS, D3D12_RESOURCE_STATE_COMMON)
                 .ok_or_else(windows::core::Error::empty)?;
@@ -7231,10 +7380,16 @@ impl Host {
             let mut rb_ptr = std::ptr::null_mut();
             // SAFETY: persistent CPU read mapping of our own readback buffer.
             unsafe { rb.Map(0, None, Some(&mut rb_ptr))? };
-            Ok((gpu, (rb, rb_ptr as usize, RESULTS)))
+            Ok((gpu, (rb, rb_ptr as usize, RESULTS), false))
         };
-        let (differs_gpu0, differs_cpu0) = make_differs("direct")?;
-        let (differs_gpu1, differs_cpu1) = make_differs("compute")?;
+        let (differs_gpu0, differs_cpu0, mapped0) = make_differs("direct")?;
+        let (differs_gpu1, differs_cpu1, mapped1) = make_differs("compute")?;
+        tracing::info!(
+            mapped = mapped0 && mapped1,
+            loads = card_hash_loads(),
+            "card compare: results stored straight into mapped PC memory, no barrier and copy behind each compare \
+             (VICTORY_CARD_RESULTS_MAPPED=0: copied back as before); loads at once per hash thread (VICTORY_CARD_HASH_LOADS)"
+        );
         // SAFETY: plain fence creation on our device.
         let fetch_fence: ID3D12Fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
         let batch = if card_batch_on() {
@@ -7273,6 +7428,7 @@ impl Host {
                 pso,
                 differs_gpu: [differs_gpu0, differs_gpu1],
                 differs_cpu: [differs_cpu0, differs_cpu1],
+                results_mapped: [mapped0, mapped1],
                 fetched: None,
                 taken: [0, 0],
                 out: [0, 0],
@@ -7603,7 +7759,13 @@ impl Host {
                         }
                         if !pre_barriers.is_empty() {
                             list.ResourceBarrier(&pre_barriers);
+                            CARD_WORK_COUNTS[3].fetch_add(1, Ordering::Relaxed);
                         }
+                        let hashed_bytes: u64 = sync_hashes
+                            .iter()
+                            .map(|(shadow, pieces)| pieces.iter().map(|&p| card_hashed_bytes(shadow, p)).sum::<u64>())
+                            .sum();
+                        CARD_WORK_COUNTS[2].fetch_add(hashed_bytes, Ordering::Relaxed);
                         let total_items: u32 = sync_hashes.iter().map(|(_, ps)| ps.len() as u32).sum();
                         let descs_needed = sync_hashes
                             .iter()
@@ -7690,6 +7852,7 @@ impl Host {
                     }
                     if !to_common.is_empty() {
                         list.ResourceBarrier(&to_common);
+                        CARD_WORK_COUNTS[3].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
                     Ok(sync_cmd_list.clone())
@@ -7810,7 +7973,14 @@ impl Host {
                         ];
                         list.ResourceBarrier(&pre_barriers);
                     }
+                    CARD_WORK_COUNTS[4].fetch_add(1, Ordering::Relaxed);
                     let check_items: u32 = check_passes.iter().map(|(_, s, ..)| s.pieces).sum();
+                    let check_bytes: u64 = check_passes
+                        .iter()
+                        .map(|(shadow, span, ..)| card_hashed_run_bytes(shadow, span.first, span.pieces))
+                        .sum();
+                    CARD_WORK_COUNTS[0].fetch_add(u64::from(check_items), Ordering::Relaxed);
+                    CARD_WORK_COUNTS[1].fetch_add(check_bytes, Ordering::Relaxed);
                     let new_descs = unique_shadows
                         .iter()
                         .filter(|s| s.card_batch_desc() == u32::MAX)
@@ -7879,7 +8049,10 @@ impl Host {
                     // narrow Enhanced `D3D12_BUFFER_BARRIER` (`COMPUTE_SHADING/UAV ->
                     // COPY/COPY_SOURCE`) before `CopyBufferRegion`, and implicit buffer
                     // decay back to `COMMON` at the `ExecuteCommandLists` boundary.
-                    if work.taken[eng] > check_start {
+                    // With `results_mapped` the compare stored them there itself:
+                    // the list ends here, and the submission's fence covers them.
+                    if let Some((byte_off, byte_len)) = results_copy(work.results_mapped[eng], check_start, work.taken[eng]) {
+                        CARD_WORK_COUNTS[5].fetch_add(1, Ordering::Relaxed);
                         if self.enhanced_barriers_on()
                             && let Some(list7) = check_list7.as_ref()
                         {
@@ -7912,8 +8085,6 @@ impl Host {
                                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                             )]);
                         }
-                        let byte_off = u64::from(check_start) * 4;
-                        let byte_len = u64::from(work.taken[eng] - check_start) * 4;
                         list.CopyBufferRegion(
                             &work.differs_cpu[eng].0,
                             byte_off,
@@ -8814,7 +8985,7 @@ impl Host {
         };
         let eng = plan.engine as usize;
         // SAFETY: the mapping of the results, which the compare (it has
-        // run) wrote and copied into `differs_cpu[eng]`.
+        // run) wrote into `differs_cpu[eng]` (itself, or by a copy).
         let differs = unsafe {
             std::slice::from_raw_parts(
                 work.differs_cpu[eng].1 as *const u32,
@@ -16622,14 +16793,24 @@ impl Meter {
                             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
                             let [shared_heap, priv_heap] = [0, 1].map(|i| CARD_BATCH_HEAP_DISPATCHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
                             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+                            let [cmp_pieces, cmp_mb, hash_mb, sync_barriers, check_barriers, result_copies] =
+                                [0, 1, 2, 3, 4, 5].map(|i| CARD_WORK_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                            let (cmp_mb, hash_mb) = (cmp_mb / 1e6, hash_mb / 1e6);
                             if passes + compares + wc_left > 0.0 {
                                 tracing::info!(
-                                    "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes \
+                                    "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces \
+                                     ({hash_mb:.1} MB read) after ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), \
+                                     {compares:.0} compare passes over {cmp_pieces:.0} pieces ({cmp_mb:.1} MB read) \
                                      (shared_heap={shared_heap:.0}/f, private_heap={priv_heap:.0}/f, VICTORY_CARD_BATCH_SHARED_HEAP={}); \
-                                     {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
+                                     barriers of ours: {sync_barriers:.1} in the lists ahead of submissions (the sends' own not counted), \
+                                     {check_barriers:.1} before compares (each drains the submission), {result_copies:.1} behind them with \
+                                     a copy of the results (VICTORY_CARD_RESULTS_MAPPED={}: 0 when on); {} loads at once per hash thread \
+                                     (VICTORY_CARD_HASH_LOADS); {wc_left:.1} MB declared written in write-combined memory left on the card \
+                                     (VICTORY_WC_NO_BACK)",
                                     if rehash_runs() { "on" } else { "off" },
-                                    if card_batch_shared_heap_on() { "1" } else { "0" }
+                                    if card_batch_shared_heap_on() { "1" } else { "0" },
+                                    if card_results_mapped() { "1" } else { "0" },
+                                    card_hash_loads()
                                 );
                             }
                         }
@@ -19162,6 +19343,38 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         )
         .expect("CARD_BATCH_COMPARE must compile cleanly under FXC cs_5_1");
         assert!(!bytes.is_empty());
+        // And with every number of loads at once `VICTORY_CARD_HASH_LOADS` takes.
+        for source in [super::CARD_COMPARE, super::CARD_BATCH_COMPARE] {
+            let as_before = super::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+            for loads in [8, 16, 32] {
+                let wide = super::card_compare_source(source, loads);
+                let bytes = super::compile(&wide, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                    .unwrap_or_else(|e| panic!("{loads} loads at once must compile: {e}"));
+                // 8: the shader as it was.
+                assert_eq!(bytes == as_before, loads == 8, "{loads} loads at once");
+            }
+        }
+    }
+
+    /// The compare's list ends with a barrier and a copy of its results into
+    /// the buffer the CPU reads only when the compare does not store them
+    /// there itself (`VICTORY_CARD_RESULTS_MAPPED`), and the switches read
+    /// what they say.
+    #[test]
+    fn card_compare_results_are_copied_only_when_not_mapped() {
+        // Dwords 3..10 of the ring: bytes 12..40.
+        assert_eq!(super::results_copy(false, 3, 10), Some((12, 28)));
+        assert_eq!(super::results_copy(false, 0, 1), Some((0, 4)));
+        // Nothing compared: nothing to copy.
+        assert_eq!(super::results_copy(false, 5, 5), None);
+        // Stored straight into mapped memory: never a copy.
+        assert_eq!(super::results_copy(true, 3, 10), None);
+        assert_eq!(super::results_copy(true, 0, 262_144), None);
+        assert_eq!(super::parse_card_hash_loads(None), 16);
+        assert_eq!(super::parse_card_hash_loads(Some("8")), 8);
+        assert_eq!(super::parse_card_hash_loads(Some(" 32 ")), 32);
+        assert_eq!(super::parse_card_hash_loads(Some("64")), 16);
+        assert!(super::card_compare_source(super::CARD_COMPARE, 32).starts_with("#define CARD_LOADS 32\n"));
     }
 
     #[test]
