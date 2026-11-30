@@ -383,6 +383,7 @@ impl<W: Work> Lane<W> {
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
+        note_pushed(number);
         state.items.push_back(Entry { number, queue, what, mark });
     }
 
@@ -914,6 +915,12 @@ impl<W: Work> Lane<W> {
             };
             mark = old_mark.max(floor);
             state_runs_held = old_runs;
+        }
+
+        // `VICTORY_PREP_DELAY_MS`: a submission is prepared no sooner than so long after the
+        // title made it.
+        if entry.what.runs() {
+            hold_until_due(entry.number);
         }
 
         if entry.what.ask().is_some() && entry.what.raises() {
@@ -1967,6 +1974,85 @@ fn join_wait_us() -> u64 {
     *US.get_or_init(|| parse_join_wait_us(std::env::var("VICTORY_JOIN_WAIT_US").ok().as_deref()))
 }
 
+/// `VICTORY_PREP_DELAY_MS=<ms>`: a submission is prepared (title memory read into the host copies,
+/// its lists sent) no sooner than so many milliseconds after the title made it (unset or 0: as
+/// soon as it is free to go; at most 100). With `VICTORY_AB` naming it, on and off by phase.
+///
+/// The card of the console reads title memory when it runs the lists, about a frame after the
+/// title submitted them; a copy reads it when the submission is prepared, which is soon after the
+/// submit call. A title that writes what its lists read after submitting them (constants written
+/// by job threads while the render thread goes on) has those bytes on the console, and not in a
+/// copy refreshed before they came. Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`), where the card
+/// reads title memory itself when it runs, has them. This tells whether that is what is missed:
+/// the card still runs a frame behind, only the preparing comes later. Not held while a thread of
+/// the title waits for the card (a fence without an event, an event asked for).
+fn prep_delay_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        let ms = std::env::var("VICTORY_PREP_DELAY_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|ms| ms.is_finite() && *ms > 0.0 && *ms <= 100.0);
+        if let Some(ms) = ms {
+            tracing::info!(ms, "submissions are prepared no sooner than this after the title made them (VICTORY_PREP_DELAY_MS)");
+        }
+        ms.map_or(0, |ms| (ms * 1000.0) as u64)
+    })
+}
+
+/// [`prep_delay_us`] now (0 in a phase of `VICTORY_AB` that has it off).
+fn prep_delay() -> u64 {
+    let us = prep_delay_us();
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PREP_DELAY_MS") {
+        return if on { us } else { 0 };
+    }
+    us
+}
+
+/// When entries were put in the line, in microseconds since [`PREP_EPOCH`], by their number in
+/// a ring (the line holds a few dozen at most; an unfolded part keeps its entry's number).
+const PUSHED_RING: usize = 4096;
+static PUSHED_US: [AtomicU64; PUSHED_RING] = [const { AtomicU64::new(0) }; PUSHED_RING];
+static PREP_EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Since the last line: submissions held for [`prep_delay`], and the microseconds held.
+static PREP_HELD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn prep_micros() -> u64 {
+    PREP_EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// Entry `number` was put in the line now.
+fn note_pushed(number: u64) {
+    if prep_delay_us() > 0 {
+        PUSHED_US[(number % PUSHED_RING as u64) as usize].store(prep_micros(), Relaxed);
+    }
+}
+
+/// Before entry `number`, a submission, is prepared: waits until it has been in the line
+/// [`prep_delay`] long, or a thread of the title waits for the card.
+fn hold_until_due(number: u64) {
+    let delay = prep_delay();
+    if delay == 0 {
+        return;
+    }
+    let due = PUSHED_US[(number % PUSHED_RING as u64) as usize].load(Relaxed) + delay;
+    let began = Instant::now();
+    let mut held = false;
+    loop {
+        let now = prep_micros();
+        if now >= due || crate::fence::has_active_waiters() {
+            break;
+        }
+        held = true;
+        std::thread::sleep(Duration::from_micros((due - now).min(1000)));
+    }
+    if held {
+        PREP_HELD[0].fetch_add(1, Relaxed);
+        PREP_HELD[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    }
+}
+
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
 fn runs_most() -> usize {
@@ -2303,6 +2389,15 @@ pub(super) fn line(frames: f64) {
         s[CROSS_JOINED] / frames,
         s[LOOKAHEAD_HITS] / frames
     );
+    let (held, held_us) = (PREP_HELD[0].swap(0, Relaxed), PREP_HELD[1].swap(0, Relaxed));
+    if prep_delay_us() > 0 {
+        tracing::info!(
+            "submissions held before preparing, per frame (VICTORY_PREP_DELAY_MS, {:.1} ms now): {:.1} held, {:.2} ms in all",
+            prep_delay() as f64 / 1000.0,
+            held as f64 / frames.max(1.0),
+            held_us as f64 / 1000.0 / frames.max(1.0)
+        );
+    }
     if s[AHEAD_ROUNDS] > 0.0 {
         tracing::info!(
             "the write watch asked ahead while the line was idle, per frame (VICTORY_SUBMIT_EARLY): {:.1} rounds, \

@@ -7303,6 +7303,114 @@ const LARGE_BUFFER_LEN: u64 = 1 << 20;
 /// `len >= LARGE_BUFFER_LEN`. Lock order is ALWAYS `BUFFERS` before `LARGE_BUFFERS`.
 static LARGE_BUFFERS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Renderer port 1 on the card (`VICTORY_PORT_CONSTANTS=2`; `1` is the port in place,
+/// `crate::port`, which this leaves off; unset: neither).
+///
+/// The title's 32-bit graphics memory holds its 174 MB heap, and the title's buffers placed in
+/// the heap are title buffers of their own. Each got a host copy of its own ([`lookup`] gives the
+/// innermost buffer's), so one memory had several copies on the card: the skinning passes write
+/// it through a view of the whole heap (the heap's copy), the draws read the vertices through the
+/// views of the buffers inside it (their own copies), and the two met only in title memory, once
+/// a flight had landed and the other copy had been refreshed: characters drawn with vertices of
+/// an earlier frame whenever the card ran a frame behind (stretched triangles; gone with every
+/// frame waited for, and with port 1, where all of them are the title's memory itself).
+///
+/// Here every ask inside a title buffer of at least [`PORT_CARD_MIN`] bytes that lies below 4
+/// GiB is given that buffer's copy, at the offset the asked bytes have in it ([`port_card_key`]):
+/// one copy of the heap on the card, two-sided as before (what the title's CPU writes goes up in
+/// the order of the queue, what shaders write is compared, fetched and landed as before), that
+/// every buffer, view and window inside it is read and written through. A buffer view that does
+/// not begin on an element of it (raw views on 16 bytes, others on a multiple of their element
+/// or of 16) still gets a copy of its own bytes (`descriptor::host::view_home`), as it did in the
+/// heap's copy before and with port 1; the buffers inside the heap begin on multiples of 16, so
+/// only views that did so already, and typed views of 12-byte elements, are such.
+///
+/// What changes beside: a root view without a size inside such a buffer reads on to the end of
+/// the heap instead of the end of its own buffer (refreshes ask about more pages; shader writes
+/// through it are declared to the heap's end), and the buffers inside it share the heap copy's
+/// resource and its state.
+pub(crate) fn port_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "2");
+        if on {
+            tracing::info!(
+                "renderer port 1 on the card (VICTORY_PORT_CONSTANTS=2): what lies in a big title buffer below 4 GiB uses that buffer's copy"
+            );
+        }
+        on
+    })
+}
+
+/// The smallest title buffer whose copy serves the buffers inside it ([`port_card`]).
+const PORT_CARD_MIN: u64 = 16 << 20;
+/// [`port_card`]'s buffers end below this: the title's 32-bit graphics memory.
+const PORT_CARD_LOW: u64 = 1 << 32;
+
+/// With [`port_card`]: of the title buffers of [`PORT_CARD_MIN`] bytes or more below
+/// [`PORT_CARD_LOW`] that hold `[address, end)`, the biggest one's key in [`BUFFERS`] (`map`,
+/// whose lock the caller holds: [`LARGE_BUFFERS`] is taken after it).
+fn port_card_key(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
+    if !port_card() || end > PORT_CARD_LOW {
+        return None;
+    }
+    let large = LARGE_BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+    large
+        .iter()
+        .filter(|&&(start, stop, resource)| {
+            start <= address && end <= stop && stop - start >= PORT_CARD_MIN && stop <= PORT_CARD_LOW && map.contains_key(&(start, resource))
+        })
+        .max_by_key(|&&(start, stop, _)| stop - start)
+        .map(|&(start, _, resource)| (start, resource))
+}
+
+/// Since the start ([`port_card`]): the title buffers whose asks went to a bigger one's copy
+/// (start, resource), and those bigger ones; since the last line, the asks answered so.
+static PORT_CARD: Mutex<(std::collections::BTreeSet<(u64, usize)>, std::collections::BTreeSet<(u64, usize)>)> =
+    Mutex::new((std::collections::BTreeSet::new(), std::collections::BTreeSet::new()));
+static PORT_CARD_ASKS: AtomicU64 = AtomicU64::new(0);
+
+/// An ask for `[address, end)` was given `outer`'s copy ([`port_card_key`]): counted, with the
+/// buffer whose own copy it would have been ([`lookup`]'s innermost) if that is another.
+fn port_card_noted(map: &BTreeMap<(u64, usize), Entry>, outer: (u64, usize), address: u64, end: u64) {
+    PORT_CARD_ASKS.fetch_add(1, Ordering::Relaxed);
+    let inner = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(key, _)| *key);
+    let Some(inner) = inner.filter(|&inner| inner != outer) else {
+        return;
+    };
+    let mut noted = PORT_CARD.lock().unwrap_or_else(|e| e.into_inner());
+    noted.1.insert(outer);
+    if noted.0.insert(inner) {
+        let n = noted.0.len();
+        if n <= 16 || n.is_power_of_two() {
+            tracing::info!(
+                buffer = format_args!("{:#x}", inner.0),
+                inside = format_args!("{:#x}", outer.0),
+                buffers = n,
+                "renderer port 1 on the card: a title buffer uses the copy of the big one it lies in, at an offset (VICTORY_PORT_CONSTANTS=2)"
+            );
+        }
+    }
+}
+
+/// For the frame-rate line ([`port_card`]): how many title buffers use a bigger one's copy, and
+/// the asks per frame answered so.
+pub(crate) fn port_card_line(frames: f64) {
+    if !port_card() {
+        return;
+    }
+    let asks = PORT_CARD_ASKS.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
+    let (buffers, outers) = {
+        let noted = PORT_CARD.lock().unwrap_or_else(|e| e.into_inner());
+        (noted.0.len(), noted.1.iter().map(|o| format!("{:#x}", o.0)).collect::<Vec<_>>())
+    };
+    tracing::info!(
+        "renderer port 1 on the card (VICTORY_PORT_CONSTANTS=2): {buffers} title buffers placed in the copy of the big buffer they lie in [{}], \
+         no copy of their own (since the start); {asks:.0} asks a frame answered with it",
+        outers.join(", ")
+    );
+}
+
 /// Maximum length of any live [`LOOSE`] window, bounding backwards range scans in
 /// [`peek_overlapping`] without missing wide windows.
 static MAX_LOOSE_LEN: AtomicU64 = AtomicU64::new(WINDOW);
@@ -7487,7 +7595,12 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    let map = buffers_read();
+    // `VICTORY_PORT_CONSTANTS=2`: as `lookup` gives it.
+    if let Some(key) = port_card_key(&map, address, end) {
+        return map.get(&key).and_then(|e| e.shadow.clone());
+    }
+    map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
 /// Every live host copy (`BUFFERS` and `LOOSE` windows) overlapping `[address, address + len)`.
@@ -7558,7 +7671,17 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        // `VICTORY_PORT_CONSTANTS=2`: inside a big buffer of the title's 32-bit graphics
+        // memory, that buffer's copy ([`port_card`]).
+        let outer = port_card_key(&map, address, end);
+        if let Some(outer) = outer {
+            port_card_noted(&map, outer, address, end);
+        }
+        let hit = match outer {
+            Some(key) => map.get_key_value(&key),
+            None => map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end),
+        };
+        match hit {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
@@ -7575,12 +7698,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
+    let key = port_card_key(&map, address, end)
+        .or_else(|| map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k));
     let Some(key) = key else {
         drop(map);
         return loose(address, end, len <= 1, any);
