@@ -1662,6 +1662,73 @@ fn partition_lpt(lens: &[usize], n_workers: usize) -> Vec<Vec<usize>> {
     buckets
 }
 
+/// Whether a submission's one asking ([`ask_once`]) asks about the groups
+/// that lie in one write-watched reservation one after the other, on one
+/// thread, and spreads over threads only what lies in different
+/// reservations (`VICTORY_ASK_BY_RESERVATION=0`: groups spread by their
+/// size alone, as before; on by default).
+///
+/// The kernel answers the askings of one reservation at most two at a time
+/// (`askings_of_one_reservation_wait_for_each_other`, i9-13900K, E-cores):
+/// four threads asking at once about four 16 MB parts of one reservation,
+/// 24 us each alone, ended at 29-32, 30-36, 31-94 and 63-165 us, the
+/// threads' time 1.6-3.4 times the 96 us of one thread asking them in turn,
+/// and the last end 0.7-1.7 times; parts 256 MB apart no better (43, 76, 112,
+/// 153 us for 23 alone), and with 500 pages written in each part worse
+/// (69-295 us, 46 alone). Four reservations asked at once ended at 27-38 us.
+/// (Nor did an asking hold up a `VirtualProtect` of other memory.) The
+/// title's GPU memory is a few reservations of gigabytes, and a submission's
+/// asking spread the groups of one over up to four threads: in timeline2 the
+/// askings were 3.8 ms a frame of the threads' time within 1.4 ms in which
+/// any was under way, their ends one after the other.
+///
+/// Why no write is missed: only which thread asks about which group, and
+/// in what order, changes. Every group is asked as before (the same pages,
+/// the same reset of the kernel's bits), with all of the asking's ranges
+/// held from before the first kernel call until the answers are noted, all
+/// under the one number of the asking, as before. Which reservation a group
+/// lies in is taken from what earlier askings noted ([`RESERVATIONS`]); a
+/// stale note only puts a group on another thread.
+fn by_reservation() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_BY_RESERVATION").is_none_or(|v| v != "0"))
+}
+
+/// The groups of an asking (`spans`: page ranges in order, apart) as jobs
+/// for threads: with `together`, the groups of one reservation known to be
+/// write-watched are one job, in order ([`by_reservation`]); every other
+/// group is a job of its own.
+fn reservation_jobs(spans: &[(usize, usize)], together: bool) -> Vec<Vec<usize>> {
+    if !together || spans.len() < 2 || !HAS_RESERVATIONS.load(std::sync::atomic::Ordering::Acquire) {
+        return (0..spans.len()).map(|i| vec![i]).collect();
+    }
+    let res = RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+    let mut jobs: Vec<Vec<usize>> = Vec::with_capacity(spans.len());
+    let mut last = None;
+    for (i, &(first, end)) in spans.iter().enumerate() {
+        let idx = res.partition_point(|s| s.last <= first);
+        let key = res.get(idx).filter(|s| s.watched && s.first <= first && end <= s.last).map(|s| s.first);
+        // (A reservation is one stretch of addresses: its groups come on end.)
+        match jobs.last_mut() {
+            Some(job) if key.is_some() && key == last => job.push(i),
+            _ => jobs.push(vec![i]),
+        }
+        last = key;
+    }
+    jobs
+}
+
+/// The groups `spans` of an asking on `n_workers` threads: [`partition_lpt`]
+/// of the jobs ([`reservation_jobs`]), each thread's groups in its jobs'
+/// order.
+fn plan_by_jobs(spans: &[(usize, usize)], jobs: &[Vec<usize>], n_workers: usize) -> Vec<Vec<usize>> {
+    let lens: Vec<usize> = jobs.iter().map(|job| job.iter().map(|&g| spans[g].1 - spans[g].0).sum()).collect();
+    partition_lpt(&lens, n_workers)
+        .into_iter()
+        .map(|bucket| bucket.into_iter().flat_map(|j| jobs[j].iter().copied()).collect())
+        .collect()
+}
+
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) in one `Asking::hold_many()` + one journal update (including
 /// standalone write-watched ranges AND hoisted `MEM_MAPPED` view ranges so
@@ -1730,8 +1797,10 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     const PARALLEL_MIN_PAGES: usize = (2 << 20) / PAGE;
     const PARALLEL_MAX_WORKERS: usize = 4;
     let total_pages: usize = spans.iter().map(|&(a, b)| b - a).sum();
+    // (One job per group without `VICTORY_ASK_BY_RESERVATION`: as before.)
+    let jobs = reservation_jobs(&spans, by_reservation());
     let n_gww = if groups.len() >= PARALLEL_MIN_GROUPS && total_pages >= PARALLEL_MIN_PAGES {
-        groups.len().min(PARALLEL_MAX_WORKERS)
+        jobs.len().min(PARALLEL_MAX_WORKERS)
     } else if !groups.is_empty() {
         1
     } else {
@@ -1748,15 +1817,15 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let (view_asked, view_written, view_publishable) = if n_tasks >= 2 {
         // Overlap `guard_many_with(&view_pieces)` (task 0, started immediately on
         // the calling thread with zero wakeup latency) with up to 4 LPT-balanced
-        // `GetWriteWatch` buckets on `victory-wide`. Both sides touch disjoint
+        // `GetWriteWatch` buckets on `victory-wide` (a reservation's groups in
+        // one, [`by_reservation`]). Both sides touch disjoint
         // page intervals (held together in `_held`) and disjoint Rust locks
         // (`GUARDS` vs `RESERVATIONS`/`REFUSED_SPANS`), with a single `JOURNAL`
         // commit after the barrier.
         let buckets: Vec<Vec<usize>> = if n_gww == 1 {
             vec![(0..groups.len()).collect()]
         } else {
-            let group_lens: Vec<usize> = spans.iter().map(|&(a, b)| b - a).collect();
-            partition_lpt(&group_lens, n_gww)
+            plan_by_jobs(&spans, &jobs, n_gww)
         };
         let gww_results: Vec<Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)>> =
             (0..n_gww).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect();
@@ -5972,6 +6041,196 @@ mod tests {
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
         // (Not asked again: memory freed here may be another test's soon.)
         IDLE.lock().unwrap().0.retain(|&(a, b), _| !(a < last && first < b));
+    }
+
+    /// `VICTORY_ASK_BY_RESERVATION`: the groups of one reservation known to
+    /// be write-watched are one job, on one thread; the others are each
+    /// alone, as all were before.
+    #[test]
+    fn the_groups_of_one_reservation_are_one_job() {
+        // Synthetic high page addresses disjoint from real allocations and other tests.
+        let b = 0x5200_0000usize;
+        let (r1, r2, r3) = (b, b + 4096, b + 8192);
+        cache_reservation(r1, r1 + 1024, true);
+        cache_reservation(r2, r2 + 1024, true);
+        cache_reservation(r3, r3 + 1024, false);
+        let spans = [
+            (r1, r1 + 16),
+            (r1 + 100, r1 + 140),
+            (r1 + 900, r1 + 1024),
+            // In no reservation noted.
+            (r1 + 2000, r1 + 2010),
+            (r2 + 5, r2 + 9),
+            (r2 + 600, r2 + 700),
+            // Not write-watched (as if): alone.
+            (r3 + 1, r3 + 2),
+            (r3 + 10, r3 + 20),
+        ];
+        let jobs = reservation_jobs(&spans, true);
+        assert_eq!(jobs, [vec![0, 1, 2], vec![3], vec![4, 5], vec![6], vec![7]]);
+        // A reservation's groups are on one thread, in order.
+        let plan = plan_by_jobs(&spans, &jobs, 4);
+        assert_eq!(plan.len(), 4);
+        assert!(plan.iter().any(|b| b.starts_with(&[0, 1, 2])), "{plan:?}");
+        assert!(plan.iter().any(|b| b.windows(2).any(|w| w == [4, 5])), "{plan:?}");
+        let mut all: Vec<usize> = plan.concat();
+        all.sort_unstable();
+        assert_eq!(all, (0..spans.len()).collect::<Vec<_>>(), "every group once");
+        // Off: each group alone, spread by size as before.
+        let alone = reservation_jobs(&spans, false);
+        assert_eq!(alone, (0..spans.len()).map(|i| vec![i]).collect::<Vec<_>>());
+        let lens: Vec<usize> = spans.iter().map(|&(a, b)| b - a).collect();
+        assert_eq!(plan_by_jobs(&spans, &alone, 4), partition_lpt(&lens, 4));
+        for r in [r1, r2, r3] {
+            forget_reservations(r * PAGE, 1024 * PAGE);
+        }
+    }
+
+    /// A submission's asking of real write-watched memory, with the groups
+    /// of one reservation asked on one thread one after the other
+    /// ([`by_reservation`]): every page the title wrote in its ranges before
+    /// the asking is in the journal from it, a write after it is found by the
+    /// next asking, and memory between the groups that no asking covered
+    /// keeps the kernel's bit until one does. Nothing is lost.
+    #[test]
+    fn a_reservation_asked_on_one_thread_loses_nothing() {
+        const MB: usize = 1 << 20;
+        let alloc = |size: usize| {
+            let kind = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+            // SAFETY: a fresh write-watched allocation, freed at the end.
+            let p = unsafe { VirtualAlloc(std::ptr::null(), size, kind, PAGE_READWRITE) } as usize;
+            assert_ne!(p, 0);
+            p
+        };
+        let (a, b) = (alloc(16 * MB), alloc(2 * MB));
+        // SAFETY: committed pages of ours.
+        let write = |at: usize| unsafe { ((at + 8) as *mut u8).write_volatile(1) };
+        let noted = |at: usize| journal().written.get(at / PAGE).unwrap_or(0);
+        // Three groups of `a`, 4 MB apart (more than a reservation's groups
+        // are joined over), and all of `b`.
+        let ranges = [(a, a + MB), (a + 5 * MB, a + 6 * MB), (a + 10 * MB, a + 11 * MB), (b, b + 2 * MB)];
+        let gap = a + 3 * MB;
+        // A host copy takes all of it.
+        let took = |at: usize, len: usize| writes(at, at + len, false).expect("watched").0;
+        let taken = took(a, 16 * MB).max(took(b, 2 * MB));
+        // The first asking notes the reservations.
+        ask_once(&ranges);
+        ask_once_end();
+        let mut pieces: Vec<(usize, usize)> = ranges.iter().map(|&(s, e)| (s / PAGE, e.div_ceil(PAGE))).collect();
+        pieces.sort_unstable();
+        let spans: Vec<(usize, usize)> = group_for_ask(&pieces, ahead_gap())
+            .into_iter()
+            .map(|g| (pieces[g.start].0, pieces[g.end - 1].1))
+            .collect();
+        assert_eq!(spans.len(), 4, "{spans:?}");
+        let jobs = reservation_jobs(&spans, true);
+        let in_a = |&g: &usize| spans[g].0 >= a / PAGE && spans[g].1 <= (a + 16 * MB) / PAGE;
+        assert_eq!(jobs.len(), 2, "{jobs:?}");
+        assert!(jobs.iter().any(|job| job.len() == 3 && job.iter().all(in_a)), "{jobs:?}");
+        // The title writes in every group, and between two of `a`'s.
+        let pages = [a + 100, a + 5 * MB + 4096, a + 11 * MB - 4096, b + MB];
+        for &at in &pages {
+            write(at);
+        }
+        write(gap);
+        ask_once(&ranges);
+        ask_once_end();
+        let asked: Vec<u64> = pages.iter().map(|&at| noted(at)).collect();
+        assert!(asked.iter().all(|&n| n > taken), "every write before the asking noted: {asked:?}, {taken}");
+        assert!(noted(gap) <= taken, "nothing asked about the gap");
+        // A write after the asking: the next one finds it.
+        write(pages[1]);
+        ask_once(&ranges);
+        ask_once_end();
+        assert!(noted(pages[1]) > asked[1]);
+        assert_eq!(noted(pages[0]), asked[0], "an answer stands");
+        // The gap kept the kernel's bit: whoever asks about it is told.
+        let since = |at: usize, len: usize| {
+            let (_, written) = writes(at, at + len, false).expect("watched");
+            written.into_iter().filter(|&(_, w)| w > taken).map(|(page, _)| page).collect::<Vec<_>>()
+        };
+        let mut want: Vec<usize> = [pages[0], gap, pages[1], pages[2]].iter().map(|&at| at / PAGE).collect();
+        want.sort_unstable();
+        assert_eq!(since(a, 16 * MB), want);
+        assert_eq!(since(b, 2 * MB), [pages[3] / PAGE]);
+        for (p, size) in [(a, 16 * MB), (b, 2 * MB)] {
+            title_memory_freed(p, size);
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    /// The measurement behind [`by_reservation`] (not a check: run with
+    /// `--ignored --nocapture`): askings of parts of one reservation on four
+    /// threads at once, and of four reservations, against one asking alone.
+    #[test]
+    #[ignore]
+    fn askings_of_one_reservation_wait_for_each_other() {
+        const PART: usize = 16 << 20;
+        let ask = |at: usize| {
+            use windows_sys::Win32::System::Memory::GetWriteWatch;
+            let mut found = vec![0usize; PART / KERNEL_PAGE];
+            let (mut count, mut granularity) = (found.len(), 0u32);
+            let began = std::time::Instant::now();
+            // SAFETY: the answer buffer holds `count` entries.
+            let failed =
+                unsafe { GetWriteWatch(1, at as *const _, PART, found.as_mut_ptr().cast(), &mut count, &mut granularity) };
+            assert_eq!(failed, 0);
+            began.elapsed().as_secs_f64() * 1e6
+        };
+        let alloc = |size: usize| {
+            let kind = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+            // SAFETY: a fresh write-watched allocation, freed at the end.
+            let p = unsafe { VirtualAlloc(std::ptr::null(), size, kind, PAGE_READWRITE) } as usize;
+            assert_ne!(p, 0);
+            for k in 0..size / KERNEL_PAGE {
+                // SAFETY: committed pages of ours.
+                unsafe { ((p + k * KERNEL_PAGE) as *mut u8).write_volatile(1) };
+            }
+            p
+        };
+        let one = alloc(4 * PART);
+        let apart: Vec<usize> = (0..4).map(|_| alloc(PART)).collect();
+        let quarters: Vec<usize> = (0..4).map(|k| one + k * PART).collect();
+        for (name, parts) in [("one reservation", quarters), ("four reservations", apart.clone())] {
+            for &p in &parts {
+                ask(p);
+            }
+            let alone = ask(parts[0]);
+            // (Let go together: a barrier wakes them one after the other.)
+            let (go, ready) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicUsize::new(0));
+            let epoch = std::time::Instant::now();
+            let (go, ready, ask) = (&go, &ready, &ask);
+            let mut spans: Vec<(f64, f64)> = std::thread::scope(|s| {
+                let asking: Vec<_> = parts
+                    .iter()
+                    .map(|&p| {
+                        s.spawn(move || {
+                            ready.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            while !go.load(std::sync::atomic::Ordering::Acquire) {
+                                std::hint::spin_loop();
+                            }
+                            let began = epoch.elapsed().as_secs_f64() * 1e6;
+                            (began, began + ask(p))
+                        })
+                    })
+                    .collect();
+                while ready.load(std::sync::atomic::Ordering::SeqCst) < parts.len() {
+                    std::hint::spin_loop();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                go.store(true, std::sync::atomic::Ordering::Release);
+                asking.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let from = spans.iter().map(|s| s.0).fold(f64::MAX, f64::min);
+            spans.sort_by(|x, y| x.1.total_cmp(&y.1));
+            let ends: Vec<f64> = spans.iter().map(|s| s.1 - from).collect();
+            eprintln!("{name}: one asking alone {alone:.0} us; four at once ended at {ends:.0?} us");
+        }
+        for p in std::iter::once(one).chain(apart) {
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        }
     }
 
     /// A kernel read into a guarded view block fails; opened first, it
