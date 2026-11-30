@@ -2191,6 +2191,9 @@ pub(super) fn present(
     let asked = PRESENTS_ASKED.fetch_add(1, Relaxed) + 1;
     if let Some(lag) = present_gpu_lag() {
         wait_card_behind(asked, lag);
+    } else if present_gpu_sync() {
+        // The frame's own present: nothing of the next frame is made while the card runs this one.
+        wait_card_behind(asked, 0);
     }
     // `VICTORY_STALL_EVERY` (tests): a frame-rate drop on purpose.
     if let Some((every, ms)) = stall_every()
@@ -2212,6 +2215,22 @@ fn stall_every() -> Option<(u64, u64)> {
         let stall = (n.trim().parse::<u64>().ok()?.max(1), ms.trim().parse::<u64>().ok()?.min(500));
         tracing::info!(every = stall.0, ms = stall.1, "a stall every so many presents (VICTORY_STALL_EVERY)");
         Some(stall)
+    })
+}
+
+/// `VICTORY_PRESENT_GPU_SYNC=1`: the title's present returns only once the card has run
+/// everything sent up to and including this present (at most 200 ms), so the title records no
+/// frame while the card runs the one before, as with a frame cap the card keeps up with, but
+/// with the title's own frame rate and our clock left as they are (`VICTORY_PRESENT_GPU_LAG`, when
+/// set, comes first; off by default).
+fn present_gpu_sync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PRESENT_GPU_SYNC").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("presents wait until the card has run their own frame (VICTORY_PRESENT_GPU_SYNC=1)");
+        }
+        on
     })
 }
 

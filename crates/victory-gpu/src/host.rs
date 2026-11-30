@@ -5181,6 +5181,103 @@ fn late_writes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_WAIT_WRITES").is_none_or(|v| v != "0"))
 }
 
+/// Whether a submission whose refreshes change a host copy with one side waits until the
+/// flights in the air have landed (`VICTORY_ONE_SIDE_WAIT=1`; off by default; with the write
+/// watch asked once per submission, `VICTORY_ASK_ONCE`, the default).
+///
+/// A copy with one side is the memory the card reads: a copy in the PC's memory (title buffers
+/// under `VICTORY_CARD_BUFFERS_MIN_KB` without `VICTORY_CARD_ALL`, windows past the card's room
+/// without `VICTORY_WINDOWS_OWN`, the views' own copies, `crate::shadow::exact`, which no switch
+/// gives two sides), or a window in card memory the CPU maps (`VICTORY_WINDOWS_BAR_MB`). Its
+/// refresh is a CPU write when the submission is prepared (`Shadow::copy`), with no order against
+/// the flights ahead of it, which may still read the bytes it replaces; a copy with two sides
+/// sends what changed up on the queue, behind them (`crate::host::send`). The title writing what
+/// the card still reads is as on the console only while its frames are paced as there, and ours
+/// are not: frame events tick on a clock (`crate::frame`) and a present returns once the frame
+/// before it was sent (`VICTORY_PRESENT_GPU_LAG` waits for the card instead). Costs a wait for the
+/// card in front of every submission that changes such a copy.
+///
+/// `2`: also a refresh of any copy that declared no shader write itself, over title memory that
+/// flights in the air may write through another copy (a view's own copy inside the title's big
+/// heap, which the skinning passes write through a view of the whole heap): title memory has
+/// what those flights write only once they have landed, and the refresh took the bytes of an
+/// earlier frame. (Shader writes that `VICTORY_WC_NO_BACK` leaves on the card are declared
+/// nowhere and never reach title memory: this sees them only with `VICTORY_WC_NO_BACK=0`.)
+fn one_side_wait() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    // Diagnostics: on (level 1) and off while the title runs (`VICTORY_AB=<s>,VICTORY_ONE_SIDE_WAIT`);
+    // not kept in the `OnceLock`, so each submission asks again.
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ONE_SIDE_WAIT") {
+        return if on { 1 } else { 0 };
+    }
+    *LEVEL.get_or_init(|| {
+        let level = match std::env::var("VICTORY_ONE_SIDE_WAIT").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if level > 0 {
+            tracing::info!(
+                level,
+                "refreshes that change a host copy with one side wait for the flights in the air (VICTORY_ONE_SIDE_WAIT)"
+            );
+        }
+        level
+    })
+}
+
+/// Whether refreshing `spans` (per copy, the span of a submission's refreshes, title addresses)
+/// changes a copy with one side, or, with `air` (what flights in the air may write, in order and
+/// joined; empty below level 2), reads what another copy's flights write ([`one_side_wait`]).
+fn one_side_changed(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)], air: &[(usize, usize)]) -> bool {
+    spans.iter().any(|(shadow, from, to)| {
+        !shadow.in_place()
+            && ((!shadow.carded() && !shadow.title_unchanged(*from, *to - *from))
+                || (!shadow.writes_pending() && touches(air, *from, *to)))
+    })
+}
+
+/// Whether a title buffer copy of `runs` writes title memory, when the submission is prepared,
+/// where a copy with one side in `spans` is refreshed ([`one_side_wait`]): `Step::Copy` is done
+/// there on the CPU, and title memory takes a `Step::Placed`'s bytes as well (`place`); the
+/// refresh behind such a step takes them into that copy there and then, which the look at what
+/// the title wrote before the steps ([`one_side_changed`]) cannot see.
+fn one_side_copied(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)], runs: &[&HostList]) -> bool {
+    let one_sided: Vec<(usize, usize)> =
+        spans.iter().filter(|(shadow, ..)| !shadow.carded() && !shadow.in_place()).map(|&(_, a, b)| (a, b)).collect();
+    if one_sided.is_empty() {
+        return false;
+    }
+    runs.iter().filter(|list| list.has_steps(STEP_COPY | STEP_PLACED)).any(|list| {
+        list.deferred().copies.iter().any(|step| {
+            let (dst, len) = match step {
+                &Step::Copy(dst, _, len) => (dst, len),
+                Step::Placed(p) => (p.dst, p.len),
+                _ => return false,
+            };
+            one_sided.iter().any(|&(a, b)| dst < b && a < dst + len)
+        })
+    })
+}
+
+/// [`one_side_wait`]'s waits since the start, and their microseconds.
+static ONE_SIDE_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts a wait of [`one_side_wait`] that took `took`, said at powers of two and every 1024th.
+fn one_side_waited(took: std::time::Duration) {
+    let us = took.as_micros() as u64;
+    let n = ONE_SIDE_WAITS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let all = ONE_SIDE_WAITS[1].fetch_add(us, Ordering::Relaxed) + us;
+    if n.is_power_of_two() || n.is_multiple_of(1024) {
+        tracing::info!(
+            waits = n,
+            ms = all / 1000,
+            "submissions waited for flights before a refresh changed a host copy with one side (VICTORY_ONE_SIDE_WAIT=1)"
+        );
+    }
+}
+
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
@@ -10064,6 +10161,26 @@ impl Host {
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
             split.part(0);
+            // `VICTORY_ONE_SIDE_WAIT=1`: behind flights, a refresh that changes a host copy
+            // with one side waits until they have landed: the card reads that copy where the
+            // refresh writes it ([`one_side_wait`]). Before the title's bytes go in under the
+            // flights' writes below, which write such a copy too.
+            let one_side = if behind { one_side_wait() } else { 0 };
+            if one_side > 0 {
+                // (Taken before the look, which takes no lock of the line's.)
+                let air = if one_side > 1 { line().written.clone() } else { Shared::NONE };
+                if one_side_changed(&batch.spans, &air) || one_side_copied(&batch.spans, runs) {
+                    let settling = std::time::Instant::now();
+                    self.settle(&mut submitted, WHY_STALE);
+                    crate::watch::ask_once(&batch.ranges);
+                    settled += settling.elapsed();
+                    one_side_waited(settling.elapsed());
+                }
+            }
+            // What flights in the air may write, for `VICTORY_AIR_KEEP` and `VICTORY_AIR_SENDS`
+            // (again below, once a settle may have landed some).
+            let air_now = line().written.clone();
+            crate::shadow::set_air(&air_now);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
@@ -10090,6 +10207,7 @@ impl Host {
         let wm_before_flush = crate::watch::journal_watermark();
         // What flights in the air may write.
         let air = line().written.clone();
+        crate::shadow::set_air(&air);
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -16774,6 +16892,7 @@ impl Meter {
                         );
                         crate::indirect::merge::line(frames);
                         crate::shadow::exact_line(frames);
+                        crate::shadow::air_line(frames);
                         crate::descriptor::sync_line(frames);
                         late_line(frames);
                         crate::queue::behind_line(frames);

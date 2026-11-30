@@ -170,6 +170,8 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
+    /// Whether it is among [`KEEPERS`]: landings of other copies into its memory are noted.
+    noted: std::sync::atomic::AtomicBool,
     /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
     /// 0 not known yet, 1 no, 2 yes.
     wc: AtomicU8,
@@ -3241,6 +3243,201 @@ fn wc_keep_stores() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_KEEP_STORES").is_some_and(|v| v == "1"))
 }
 
+/// Whether a copy that sends only the dwords the title changes ([`Shadow::keep_stores`]: the
+/// big write-combined copies `VICTORY_WC_NO_BACK` and `VICTORY_WC_KEEP_STORES` leave their shader
+/// writes on the card, and the copies found by address) also leaves out the dwords that a
+/// landing of another copy's shader writes put into title memory (`VICTORY_LANDED_NOT_UP=1`; off
+/// by default).
+///
+/// Two copies hold the same title memory: the title's 174 MB heap, which the skinning passes
+/// write through a view of all of it, and a copy of a view or a smaller title buffer inside it,
+/// whose shader writes are put into title memory when their flight lands ([`put_changed`],
+/// `crate::land`). The write watch takes that landing for a write of the title's (see
+/// [`Shadow::relay_merge`]), and the heap copy's next refresh sent those dwords up, from a flight
+/// of an earlier frame, over what this frame's skinning had written there: when the landing came
+/// between the submission with the skinning and the one with the draws, characters were drawn
+/// with some vertices a frame old (stretched triangles for a frame, more often the further the
+/// title ran ahead of the card; none with every frame waited for).
+///
+/// Here a landing notes the dwords it changes, with their values, where they lie in such a copy
+/// (other than the landing's own), before it writes them ([`note_landed_dwords`]); the copy's
+/// refresh takes a noted dword into its CPU side without sending it while title memory still
+/// holds the landed value ([`take_landed_dwords`]). What the title writes there afterwards
+/// differs and goes up. What it risks: a dword that only the other copy's shaders write and
+/// that is read through this copy no longer reaches it that way; the title writing the very
+/// value a landing put there within [`LANDED_FRAMES`] is not sent.
+pub(crate) fn landed_not_up() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_LANDED_NOT_UP").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "copies that send only the dwords the title changes leave out what landings of other copies put into title memory (VICTORY_LANDED_NOT_UP=1)"
+            );
+        }
+        on
+    })
+}
+
+/// The copies [`landed_not_up`] keeps landings out of: (start, end) of their title memory, and
+/// the copy's address.
+static KEEPERS: std::sync::RwLock<Vec<(usize, usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Notes `shadow` among [`KEEPERS`] ([`landed_not_up`]).
+fn keeper(shadow: &Shadow) {
+    if !landed_noted() || shadow.noted.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let id = std::ptr::from_ref(shadow) as usize;
+    let mut keepers = KEEPERS.write().unwrap_or_else(|e| e.into_inner());
+    if !keepers.iter().any(|k| k.2 == id) {
+        keepers.push((shadow.start as usize, (shadow.start + shadow.len) as usize, id));
+        tracing::info!(
+            start = format_args!("{:#x}", shadow.start),
+            len = format_args!("{:#x}", shadow.len),
+            "landings of other copies into this copy's memory are noted, and not sent up to it (VICTORY_LANDED_NOT_UP=1 / VICTORY_AIR_KEEP=2)"
+        );
+    }
+}
+
+/// The dwords a landing changed, from the key (a title address, a multiple of 4) on.
+struct LandedDwords {
+    /// The values it put there.
+    vals: Box<[u32]>,
+    /// Which of the dwords it changed, a bit each.
+    mask: Box<[u64]>,
+    /// [`crate::frame::current`] when it did.
+    frame: u64,
+}
+
+/// Notes of landings into [`KEEPERS`]' memory, by title address; none spans more than
+/// [`LANDED_CHUNK`] bytes.
+static LANDED_DWORDS: std::sync::RwLock<BTreeMap<usize, LandedDwords>> = std::sync::RwLock::new(BTreeMap::new());
+/// How many notes there are, and their bytes.
+static LANDED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LANDED_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// The frame the notes were last looked through for old ones.
+static LANDED_PRUNED: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Dwords left out of sends so far.
+static LANDED_KEPT: AtomicU64 = AtomicU64::new(0);
+/// The most bytes a note spans.
+const LANDED_CHUNK: usize = 64 << 10;
+/// Frames a note is kept, and the most bytes of notes (past that they are all let go).
+const LANDED_FRAMES: u64 = 32;
+const LANDED_MOST: usize = 32 << 20;
+
+/// A landing is about to put `now` over `was` (as read) in title memory from `at` on: where
+/// that lies in a copy of [`KEEPERS`] other than `from` (the landing copy's address, 0 if none),
+/// the dwords it changes are noted with their values ([`landed_not_up`]). Called before title
+/// memory is written, so that a refresh that reads the landed value finds the note.
+pub(crate) fn note_landed_dwords(at: usize, was: &[u8], now: &[u8], from: usize) {
+    if !landed_noted() || now.len() != was.len() || now.len() < 4 {
+        return;
+    }
+    let end = at + now.len();
+    if !KEEPERS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(s, e, id)| id != from && s < end && at < e) {
+        return;
+    }
+    let frame = crate::frame::current();
+    let mut chunk = at.next_multiple_of(4);
+    while chunk + 4 <= end {
+        let stop = (chunk + LANDED_CHUNK).min(end & !3);
+        let count = (stop - chunk) / 4;
+        let mut vals = vec![0u32; count];
+        let mut mask = vec![0u64; count.div_ceil(64)];
+        let mut any = false;
+        for (i, val) in vals.iter_mut().enumerate() {
+            let o = chunk - at + 4 * i;
+            let w = u32::from_ne_bytes([was[o], was[o + 1], was[o + 2], was[o + 3]]);
+            let p = u32::from_ne_bytes([now[o], now[o + 1], now[o + 2], now[o + 3]]);
+            if w != p {
+                *val = p;
+                mask[i / 64] |= 1u64 << (i % 64);
+                any = true;
+            }
+        }
+        if any {
+            insert_landed(chunk, vals, mask, frame);
+        }
+        chunk = stop;
+    }
+}
+
+/// Adds a note ([`note_landed_dwords`]), merged into one of the same place and length.
+fn insert_landed(at: usize, vals: Vec<u32>, mask: Vec<u64>, frame: u64) {
+    let bytes = 4 * vals.len();
+    let mut map = LANDED_DWORDS.write().unwrap_or_else(|e| e.into_inner());
+    if LANDED_PRUNED.swap(frame, Ordering::Relaxed) != frame || LANDED_BYTES.load(Ordering::Relaxed) + bytes > LANDED_MOST {
+        map.retain(|_, l| l.frame + LANDED_FRAMES >= frame);
+        let mut held: usize = map.values().map(|l| 4 * l.vals.len()).sum();
+        if held + bytes > LANDED_MOST {
+            map.clear();
+            held = 0;
+        }
+        LANDED_BYTES.store(held, Ordering::Relaxed);
+    }
+    let same = map.get(&at).is_some_and(|old| old.vals.len() == vals.len());
+    if same && let Some(old) = map.get_mut(&at) {
+        for (i, &v) in vals.iter().enumerate() {
+            if mask[i / 64] >> (i % 64) & 1 != 0 {
+                old.vals[i] = v;
+            }
+        }
+        for (o, m) in old.mask.iter_mut().zip(&mask) {
+            *o |= m;
+        }
+        old.frame = frame;
+    } else {
+        let note = LandedDwords { vals: vals.into_boxed_slice(), mask: mask.into_boxed_slice(), frame };
+        if let Some(old) = map.insert(at, note) {
+            LANDED_BYTES.fetch_sub(4 * old.vals.len(), Ordering::Relaxed);
+        }
+        LANDED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+    LANDED_COUNT.store(map.len(), Ordering::Release);
+}
+
+/// [`landed_not_up`], in a refresh of a copy of [`KEEPERS`]: of title memory from `at` on, read
+/// into `title`, the dwords a landing put there and that still hold the landed value are taken
+/// into `held` (the copy's CPU side there) as they are, so that comparing the two sends nothing
+/// of them.
+fn take_landed_dwords(at: usize, title: &[u8], held: &mut [u8]) {
+    if LANDED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let end = at + held.len().min(title.len());
+    let mut kept = 0u64;
+    {
+        let map = LANDED_DWORDS.read().unwrap_or_else(|e| e.into_inner());
+        for (&start, l) in map.range(at.saturating_sub(LANDED_CHUNK)..end) {
+            let stop = (start + 4 * l.vals.len()).min(end);
+            // (`start` is a multiple of 4, and so is every dword of the note.)
+            let mut a = start.max(at).next_multiple_of(4);
+            while a + 4 <= stop {
+                let i = (a - start) / 4;
+                if l.mask[i / 64] >> (i % 64) & 1 != 0 {
+                    let o = a - at;
+                    let v = l.vals[i].to_ne_bytes();
+                    if title[o..o + 4] == v && held[o..o + 4] != v {
+                        held[o..o + 4].copy_from_slice(&v);
+                        kept += 1;
+                    }
+                }
+                a += 4;
+            }
+        }
+    }
+    if kept > 0 {
+        let all = LANDED_KEPT.fetch_add(kept, Ordering::Relaxed) + kept;
+        if all == kept || (all - kept) >> 16 != all >> 16 {
+            tracing::info!(
+                dwords = all,
+                "dwords landings of other copies put into title memory, not sent up to a copy that keeps what its shaders wrote (VICTORY_LANDED_NOT_UP=1 / VICTORY_AIR_KEEP=2)"
+            );
+        }
+    }
+}
+
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
 /// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). With every copy
 /// left, the 4070 SUPER's cutscenes went near black (run xd-wcnoback,
@@ -3349,6 +3546,188 @@ fn send_changed() -> bool {
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
 static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether a refresh of a copy in the card's memory takes, and sends up, only the dwords title
+/// memory changed ([`send_changed`]'s way) where whole pages went up before, in two places: what
+/// flights still in the air may write (their declared shader writes, through any copy), and the
+/// pages a landing wrote in the last [`AIR_KEEP_FRAMES`] frames (`VICTORY_AIR_KEEP=1`; off by
+/// default; flipped while the title runs by `VICTORY_AB`).
+///
+/// A page counts as written when anything wrote its title memory: the title, or a landing
+/// putting a flight's shader writes there (`crate::land`, [`put_changed`]). The next refresh of
+/// it sent it up whole, from title memory, over everything the card held in it that title
+/// memory does not have: what shaders wrote through views nobody declared
+/// (`VICTORY_PICKED_WRITES` off: it never comes back) and what flights still in the air wrote.
+/// Frame N's flights land while frame N+1 is prepared, so that send came behind frame N+1's
+/// passes that had already written there, and its draws read the older bytes (characters'
+/// vertices a frame old; never with frames waited for, when every landing comes before the
+/// next frame's first submission). Here such a page sends the dwords title memory holds other
+/// than the copy's CPU side, which is the title's writes (a landing puts its bytes into both),
+/// and the card keeps the rest. What it risks: the title writing a value over the same value is
+/// not sent (as `VICTORY_SEND_CHANGED=1`, which does this for every page and broke indirect light
+/// in run tile1-0).
+pub(crate) fn air_keep() -> bool {
+    air_keep_level() > 0
+}
+
+/// `VICTORY_AIR_KEEP`: 0 off, 1 ([`air_keep`]), 2: also the title's bytes put in under flights'
+/// writes ([`Shadow::merge_under_writes`]) leave out what a landing of another copy put into
+/// title memory ([`air_keep_notes`]). With `VICTORY_AB` naming it: the level asked for (1 if
+/// none) in the phases it is on, 0 in the others.
+pub(crate) fn air_keep_level() -> u8 {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_AIR_KEEP") {
+        return if on { air_keep_asked().max(1) } else { 0 };
+    }
+    air_keep_asked()
+}
+
+/// The level the variable asks for.
+fn air_keep_asked() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = match std::env::var("VICTORY_AIR_KEEP").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if level > 0 {
+            tracing::info!(
+                level,
+                "refreshes send only changed dwords where flights may write or landings wrote; at 2 the title's bytes under flights' writes leave out other copies' landings (VICTORY_AIR_KEEP)"
+            );
+        }
+        level
+    })
+}
+
+/// Whether landings are noted ([`note_landed_dwords`]) for `VICTORY_AIR_KEEP=2`: a copy in the
+/// card's memory whose shaders write it, as the title's 174 MB heap (not write-combined, so not
+/// one of [`landed_not_up`]'s), is among [`KEEPERS`]. Asked of the variable alone, so that the
+/// notes are there when `VICTORY_AB` turns it on.
+fn air_keep_notes() -> bool {
+    air_keep_asked() >= 2
+}
+
+/// Whether landings are noted at all ([`landed_not_up`] or [`air_keep_notes`]).
+pub(crate) fn landed_noted() -> bool {
+    landed_not_up() || air_keep_notes()
+}
+
+/// Frames a landing makes its pages compared dword by dword ([`air_keep`]).
+const AIR_KEEP_FRAMES: u64 = 2;
+
+/// Whether what goes up inside flights' declared writes is counted for the frame line
+/// (`VICTORY_AIR_SENDS=1`; off by default): [`air_line`].
+pub(crate) fn air_sends() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AIR_SENDS").is_some_and(|v| v == "1"))
+}
+
+/// What flights in the air may write, as the submission being prepared found it (title
+/// addresses, in order, joined); kept only for [`air_keep`] and [`air_sends`].
+static AIR: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static AIR_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The submission being prepared found `air` in the air (before its refreshes).
+pub(crate) fn set_air(air: &[(usize, usize)]) {
+    if !air_keep() && !air_sends() {
+        AIR_ANY.store(false, Ordering::Release);
+        return;
+    }
+    let mut kept = AIR.write().unwrap_or_else(|e| e.into_inner());
+    kept.clear();
+    kept.extend_from_slice(air);
+    AIR_ANY.store(!kept.is_empty(), Ordering::Release);
+}
+
+/// Bytes of title memory `[from, to)` that flights in the air may write ([`set_air`]).
+fn air_bytes(from: usize, to: usize) -> usize {
+    if from >= to || !AIR_ANY.load(Ordering::Acquire) {
+        return 0;
+    }
+    let air = AIR.read().unwrap_or_else(|e| e.into_inner());
+    let mut i = air.partition_point(|r| r.1 <= from);
+    let mut n = 0;
+    while let Some(&(a, b)) = air.get(i) {
+        if a >= to {
+            break;
+        }
+        n += b.min(to) - a.max(from);
+        i += 1;
+    }
+    n
+}
+
+/// Whether [`air_keep`] compares title memory `[from, to)` dword by dword.
+fn air_kept(from: usize, to: usize) -> bool {
+    air_keep() && (air_bytes(from, to) > 0 || crate::watch::landed_lately(from, to - from, AIR_KEEP_FRAMES))
+}
+
+/// Where what goes up to a copy in the card's memory comes from ([`air_line`]).
+const AIR_SOURCES: [&str; 8] = [
+    "dwords compared",
+    "a page never taken, whole",
+    "a range copied whole",
+    "a page a landing was noted in, whole",
+    "title bytes under flights' writes",
+    "a merge",
+    "resent or other",
+    "a copy with one side, written in place",
+];
+const SRC_DWORDS: usize = 0;
+const SRC_FIRST: usize = 1;
+const SRC_WHOLE: usize = 2;
+const SRC_LANDED: usize = 3;
+const SRC_UNDER: usize = 4;
+const SRC_MERGE: usize = 5;
+const SRC_OTHER: usize = 6;
+const SRC_ONE_SIDED: usize = 7;
+
+/// Since the last frame line ([`air_sends`]): bytes that went up inside flights' declared
+/// writes, by source; the times something did; and per copy (start, length) those bytes, into
+/// copies with declared writes of their own in the air and into copies without.
+static AIR_SOURCE_BYTES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static AIR_HITS: AtomicU64 = AtomicU64::new(0);
+static AIR_COPIES: Mutex<BTreeMap<(u64, u64), [u64; 2]>> = Mutex::new(BTreeMap::new());
+/// Since the last frame line ([`air_sends`]): bytes sent up whole (not compared) into pages a
+/// landing wrote in the last [`AIR_KEEP_FRAMES`] frames, inside flights' writes or not.
+static AIR_LANDED_WHOLE: AtomicU64 = AtomicU64::new(0);
+
+/// Logs [`AIR_SOURCE_BYTES`] and the copies that took most, per frame over `frames`, with the
+/// frame line ([`air_sends`]).
+pub(crate) fn air_line(frames: f64) {
+    if !air_sends() {
+        return;
+    }
+    let frames = frames.max(1.0);
+    let by: Vec<u64> = AIR_SOURCE_BYTES.iter().map(|b| b.swap(0, Ordering::Relaxed)).collect();
+    let hits = AIR_HITS.swap(0, Ordering::Relaxed);
+    let landed_whole = AIR_LANDED_WHOLE.swap(0, Ordering::Relaxed);
+    let copies = std::mem::take(&mut *AIR_COPIES.lock().unwrap_or_else(|e| e.into_inner()));
+    let total: u64 = by.iter().sum();
+    let kb = |n: u64| n as f64 / 1024.0 / frames;
+    let sources: Vec<String> =
+        AIR_SOURCES.iter().zip(&by).filter(|(_, n)| **n > 0).map(|(s, n)| format!("{s} {:.1} KB", kb(*n))).collect();
+    let count = copies.len();
+    let mut top: Vec<((u64, u64), [u64; 2])> = copies.into_iter().collect();
+    top.sort_unstable_by_key(|(_, n)| std::cmp::Reverse(n[0] + n[1]));
+    let named: Vec<String> = top
+        .iter()
+        .take(6)
+        .map(|((start, len), n)| format!("{start:#x}+{len:#x}: {:.1} KB (own flights {:.1}, others' {:.1})", kb(n[0] + n[1]), kb(n[0]), kb(n[1])))
+        .collect();
+    tracing::info!(
+        "sent inside flights' declared writes, per frame (VICTORY_AIR_SENDS=1, VICTORY_AIR_KEEP {}): {:.1} KB, {:.2} times, {count} copies; by source: [{}]; most: [{}]; sent whole into pages a landing wrote lately: {:.1} KB",
+        if air_keep() { "on" } else { "off" },
+        kb(total),
+        hits as f64 / frames,
+        sources.join(", "),
+        named.join("; "),
+        kb(landed_whole)
+    );
+}
+
 
 /// [`SEND`], taken.
 #[cfg(feature = "diagnostics")]
@@ -3580,6 +3959,8 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    // (Before title memory is written: `landed_not_up`.)
+    note_landed_dwords(at, title, merged, 0);
     crate::watch::landing(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
@@ -3892,6 +4273,10 @@ pub(crate) fn title_range_of(shadow_id: usize, from: usize, to: usize) -> Option
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if self.noted.load(Ordering::Relaxed) {
+            let id = std::ptr::from_ref::<Shadow>(&*self) as usize;
+            KEEPERS.write().unwrap_or_else(|e| e.into_inner()).retain(|k| k.2 != id);
+        }
         SHADOW_BASES
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -4458,6 +4843,7 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            noted: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
@@ -4511,6 +4897,11 @@ impl Shadow {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
+        // `VICTORY_AIR_KEEP=2`: a big copy in the card's memory whose shaders write it (the
+        // title's heap) has other copies' landings into its memory noted ([`air_keep_notes`]).
+        if self.card.is_some() && self.len >= 1 << 20 && !self.noted.load(Ordering::Relaxed) && air_keep_notes() {
+            keeper(self);
+        }
         list.defer_gpu_write(self, address as usize, clamped as usize);
     }
 
@@ -5152,7 +5543,8 @@ impl Shadow {
             let item = &stale[i];
             total_runs += runs.len() as u64;
             total_bytes += runs.iter().map(|r| r.1 as u64).sum::<u64>();
-            if carded && !runs.is_empty() {
+            if !runs.is_empty() && (carded || air_sends()) {
+                // (A copy with one side took them in place: only counted, `VICTORY_AIR_SENDS`.)
                 batched_card_runs.extend(runs.into_iter().map(|(r, m)| (item.lo - start + r, item.lo - start + r + m)));
             }
             // Taken, if the range holds all of the page that is in the
@@ -5167,7 +5559,11 @@ impl Shadow {
             MERGED[2].fetch_add(total_bytes, Ordering::Relaxed);
         }
         if !batched_card_runs.is_empty() {
-            self.card_changed_runs(batched_card_runs.into_iter());
+            if carded {
+                self.card_changed_from(SRC_UNDER, batched_card_runs.into_iter());
+            } else {
+                self.air_count(SRC_ONE_SIDED, &batched_card_runs);
+            }
         }
         drop(before);
         drop(merging);
@@ -5244,6 +5640,11 @@ impl Shadow {
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
             if self.card.is_some() {
+                // `VICTORY_AIR_KEEP=2`: what landings of other copies put into title memory here
+                // is no write of the title's; the CPU's side takes it, and nothing of it goes up.
+                if air_keep_level() >= 2 && self.noted.load(Ordering::Relaxed) {
+                    take_landed_dwords(lo, title, held);
+                }
                 // Fused 1-pass AVX2 diff+copy into exclusively-owned CPU staging:
                 // any non-word run (`!goes_as_words`) is >= 260 B with >= 4 B gap,
                 // so a 64 KiB page holds at most 248 < 256 non-word runs. Reserve
@@ -5348,6 +5749,26 @@ impl Shadow {
     /// (`crate::watch::JournalRead`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
         crate::watch::with_journal(|j| self.nothing_new_in(address, len, j))
+    }
+
+    /// Whether a refresh of `[address, address + len)` finds nothing the title wrote since the
+    /// copy took it, ranges shaders may be writing included (`false` where that is not known
+    /// without asking: memory that is not watched). A copy never refreshed yet answers `true`:
+    /// no submission was given its bytes. For `VICTORY_ONE_SIDE_WAIT` (`crate::host`).
+    pub(crate) fn title_unchanged(&self, address: usize, len: usize) -> bool {
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        match self.watched.load(Ordering::Relaxed) {
+            0 => true,
+            1 | GUARDED => crate::watch::with_journal(|j| self.nothing_new_ignoring_pending(from, to, j)),
+            _ => false,
+        }
     }
 
     /// Like [`Shadow::nothing_new`], reusing a caller-held [`crate::watch::JournalRead`]
@@ -5769,7 +6190,7 @@ impl Shadow {
                             dirty_runs[dirty_n] = (lo, hi);
                             dirty_n += 1;
                         } else {
-                            self.card_changed_runs(dirty_runs[..dirty_n].iter().copied());
+                            self.card_changed_from(SRC_LANDED, dirty_runs[..dirty_n].iter().copied());
                             dirty_runs[0] = (lo, hi);
                             dirty_n = 1;
                         }
@@ -5783,7 +6204,7 @@ impl Shadow {
                     ECHO[1].fetch_add(echo_diff, Ordering::Relaxed);
                 }
                 if dirty_n > 0 {
-                    self.card_changed_runs(dirty_runs[..dirty_n].iter().copied());
+                    self.card_changed_from(SRC_LANDED, dirty_runs[..dirty_n].iter().copied());
                 }
             }
         });
@@ -5797,7 +6218,12 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        // `VICTORY_AIR_KEEP=1`: where flights may write or a landing wrote lately, dwords too.
+        let Some(card) = self
+            .card
+            .as_ref()
+            .filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed() || air_kept(from, to))
+        else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
@@ -5819,12 +6245,22 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
+                // `VICTORY_LANDED_NOT_UP=1`: what landings of other copies put here is no
+                // change of the title's ([`landed_not_up`]).
+                // At `VICTORY_AIR_KEEP=2` likewise for the copies it notes landings for.
+                if !whole
+                    && ((self.changes_only.load(Ordering::Relaxed) && landed_not_up())
+                        || (air_keep_level() >= 2 && self.noted.load(Ordering::Relaxed)))
+                {
+                    take_landed_dwords(at, title, held);
+                }
                 let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                let source = if whole { SRC_FIRST } else { SRC_DWORDS };
+                self.card_changed_from(source, runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
@@ -5858,7 +6294,11 @@ impl Shadow {
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
-        self.card_changed(from - start, to - start);
+        if self.card.is_some() {
+            self.card_changed_from(SRC_WHOLE, std::iter::once((from - start, to - start)));
+        } else {
+            self.air_count(SRC_ONE_SIDED, &[(from - start, to - start)]);
+        }
         to - from
     }
 
@@ -5871,7 +6311,9 @@ impl Shadow {
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
-        self.changes_only.store(true, Ordering::Relaxed);
+        if !self.changes_only.swap(true, Ordering::Relaxed) {
+            keeper(self);
+        }
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
@@ -5887,6 +6329,49 @@ impl Shadow {
 
     /// [`Shadow::card_changed`] of each of `runs`.
     fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
+        self.card_changed_from(SRC_OTHER, runs);
+    }
+
+    /// [`air_sends`]: of `runs` (offsets), what lies inside flights' declared writes is counted
+    /// for `source` ([`AIR_SOURCES`]).
+    fn air_count(&self, source: usize, runs: &[(usize, usize)]) {
+        if !air_sends() {
+            return;
+        }
+        let start = self.start as usize;
+        // Sent whole into pages a landing wrote lately: what `VICTORY_AIR_KEEP` compares instead.
+        if matches!(source, SRC_FIRST | SRC_WHOLE | SRC_LANDED) {
+            let mut landed = 0usize;
+            for &(a, b) in runs {
+                let (mut at, end) = (start + a, start + b);
+                while at < end {
+                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(end);
+                    if crate::watch::landed_lately(at, next - at, AIR_KEEP_FRAMES) {
+                        landed += next - at;
+                    }
+                    at = next;
+                }
+            }
+            if landed > 0 {
+                AIR_LANDED_WHOLE.fetch_add(landed as u64, Ordering::Relaxed);
+            }
+        }
+        if !AIR_ANY.load(Ordering::Acquire) {
+            return;
+        }
+        let n: usize = runs.iter().map(|&(a, b)| air_bytes(start + a, start + b)).sum();
+        if n == 0 {
+            return;
+        }
+        AIR_SOURCE_BYTES[source].fetch_add(n as u64, Ordering::Relaxed);
+        AIR_HITS.fetch_add(1, Ordering::Relaxed);
+        let own = usize::from(!self.writes_pending());
+        let mut copies = AIR_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        copies.entry((self.start, self.len)).or_insert([0; 2])[own] += n as u64;
+    }
+
+    /// [`Shadow::card_changed_runs`], from `source` ([`AIR_SOURCES`]).
+    fn card_changed_from(&self, source: usize, runs: impl Iterator<Item = (usize, usize)>) {
         let Some(card) = &self.card else {
             return;
         };
@@ -5894,8 +6379,15 @@ impl Shadow {
         if runs.peek().is_none() {
             return;
         }
+        // `VICTORY_AIR_SENDS=1`: counted once the runs are noted, outside the lock.
+        let mut counted: Vec<(usize, usize)> = Vec::new();
+        let counting =
+            air_sends() && (AIR_ANY.load(Ordering::Acquire) || matches!(source, SRC_FIRST | SRC_WHOLE | SRC_LANDED));
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         for (from, to) in runs {
+            if counting {
+                counted.push((from, to));
+            }
             match dirty.ranges.last_mut() {
                 Some(last) if from >= last.0 && from <= last.1 => {
                     last.1 = last.1.max(to);
@@ -5924,6 +6416,10 @@ impl Shadow {
             && let Some(me) = card.me.get()
         {
             TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
+        drop(dirty);
+        if counting {
+            self.air_count(source, &counted);
         }
     }
 
@@ -6271,7 +6767,7 @@ impl Shadow {
             old.copy_from_slice(gpu);
         }
         // The card's side and its "before" take the result.
-        self.card_changed(at, at + n);
+        self.card_changed_from(SRC_MERGE, std::iter::once((at, at + n)));
         written
     }
 
@@ -7394,6 +7890,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
+    keeper(&shadow);
     Some(shadow)
 }
 
@@ -7583,11 +8080,38 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
     // Allocate the D3D12 buffer (`CreateCommittedResource` + `MakeResident`)
     // outside the global `EXACT` mutex so concurrent threads are not blocked.
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    let size = len.next_multiple_of(256);
+    let (buffer, data) = host()?.shared_buffer(size)?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+    // `VICTORY_EXACT_TWO_SIDES=1`: shaders get a buffer of its own, and the one just made is the
+    // CPU's side ([`exact_card_for`]).
+    let (buffer, card) = match exact_card_for(size) {
+        Some(on_card) => {
+            crate::host::name(&on_card, || format!("title view {address:#x}+{len:#x}, the card's side"));
+            let card = Card {
+                staging: buffer,
+                before: std::sync::OnceLock::new(),
+                making_before: Mutex::new(()),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                me: std::sync::OnceLock::new(),
+                size,
+                hash_stale: Mutex::new(Vec::new()),
+                batch_desc: AtomicU32::new(u32::MAX),
+            };
+            (on_card, Some(card))
+        }
+        None => (buffer, None),
+    };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let candidate = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let mut shadow = Shadow::new(buffer, data, gpu, address, len);
+    shadow.card = card;
+    let candidate = Arc::new(shadow);
+    if candidate.card.is_some() {
+        carded(&candidate);
+    }
 
     // Re-acquire `EXACT` to insert; if another thread raced and inserted the
     // entry while we were allocating, reuse it and drop our extra allocation
@@ -7613,6 +8137,45 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Copies of single views' bytes made since the start.
 pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a view's own copy ([`exact`]) has two sides (`VICTORY_EXACT_TWO_SIDES=1`; off by
+/// default): the CPU's in the PC's memory, which its refresh writes, and the one shaders read, in
+/// the card's memory (in the PC's if the card makes none), which what changed goes up to on the
+/// queue in front of the submission, behind the flights before it, as for title buffers
+/// (`VICTORY_CARD_ALL`) and windows (`VICTORY_WINDOWS_OWN`).
+///
+/// With one side, the copy is what the card reads while the refresh of a later submission
+/// writes it on the CPU: the flights ahead of it read the later submission's bytes. These copies
+/// are of views the title places at ring positions inside its big heap (constants, job records),
+/// and no other switch gives them two sides. The title's own buffer copies are done in title
+/// memory when their submission is prepared (`crate::host::place`), and a view's copy that lies
+/// over the destination takes the bytes at its next refresh, there and then.
+fn exact_two_sides() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_EXACT_TWO_SIDES").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("views' own copies have two sides (VICTORY_EXACT_TWO_SIDES=1)");
+        }
+        on
+    })
+}
+
+/// The card's side of a view's own copy of `size` bytes, with [`exact_two_sides`]: in the card's
+/// memory, else in the PC's.
+fn exact_card_for(size: u64) -> Option<ID3D12Resource> {
+    if !exact_two_sides() || !cards() {
+        return None;
+    }
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    let buffer = host.uav_buffer(size).or_else(|| host.shared_buffer(size).map(|(buffer, _)| buffer))?;
+    // (Counted down with the title buffers' card sides when it goes.)
+    CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+    Some(buffer)
+}
 
 /// With the frame line: the buffer views that got a copy of their own
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.

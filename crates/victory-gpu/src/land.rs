@@ -875,6 +875,16 @@ unsafe fn piece_at(
         if pre_opened && !differing[(title + from) / PAGE - base] {
             return;
         }
+        // `VICTORY_LANDED_NOT_UP=1` / `VICTORY_AIR_KEEP=2`: what this puts into title memory is
+        // noted for other copies of it, before it is put there (`crate::shadow::landed_noted`).
+        if crate::shadow::landed_noted() {
+            // SAFETY: the caller's: `now` and `held` are ours over the part, and the merge
+            // below has not written `held` there yet.
+            let (was, put) = unsafe {
+                (std::slice::from_raw_parts(held.add(from).cast_const(), n), std::slice::from_raw_parts(now.add(from), n))
+            };
+            crate::shadow::note_landed_dwords(title + from, was, put, copy as usize);
+        }
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };

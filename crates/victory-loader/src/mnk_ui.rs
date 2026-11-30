@@ -672,6 +672,11 @@ mod win {
         }
 
         let stem = sanitize_stem(url);
+        // The movie itself, to read its ActionScript offline (in the cache, never the repository).
+        let movie_path = dir.join(format!("{stem}.gfx"));
+        if victory_core::ensure_outside_repo(&movie_path).is_ok() {
+            let _ = std::fs::write(&movie_path, raw);
+        }
         if let Some(dump) = swf::build_probe_dump(url, raw) {
             let summary_path = dir.join(format!("{stem}_summary.txt"));
             if victory_core::ensure_outside_repo(&summary_path).is_ok() {
