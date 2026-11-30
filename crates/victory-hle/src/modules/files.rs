@@ -97,6 +97,16 @@ pub fn mount_at(letter: char, root: &Path) {
     MOUNTED_MASK.fetch_or(1u32 << index, Ordering::Release);
 }
 
+/// The host folder mounted as drive `letter` (`G`: the title's package), if one is.
+pub(crate) fn mounted(letter: char) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let letter = u16::try_from(u32::from(letter.to_ascii_uppercase())).ok()?;
+    drives()
+        .iter()
+        .find(|(l, _)| *l == letter)
+        .map(|(_, root)| std::ffi::OsString::from_wide(root).into())
+}
+
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
 /// keeps its own). An empty root is the current directory, as it is to a
 /// path joined to it: it is the title's folder when the title is run by its

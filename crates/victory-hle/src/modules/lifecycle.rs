@@ -21,6 +21,8 @@ use windows_sys::core::{PCSTR, PCWSTR, w};
 
 use crate::{HleModule, hle_export};
 
+mod icon;
+
 /// A suspend routine (`quiesced`) or a constrained-change routine
 /// (`constrained`): both take a flag and the title's context.
 type Routine = extern "system" fn(flag: u8, context: *mut c_void);
@@ -246,7 +248,15 @@ pub extern "system" fn CreateWindowExW(
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
     let (ex_style, x, y) = offscreen(parent, style, ex_style, x, y, width);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // A top-level window has the product's name in place of the title's own text.
+    let title: Vec<u16>;
+    let name = if top_level(parent, style) {
+        title = victory_gpu::brand::window_title().encode_utf16().chain(Some(0)).collect();
+        title.as_ptr()
+    } else {
+        name
+    };
+    // SAFETY: the title's own arguments, forwarded (the size fitted, the name ours or theirs).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -254,6 +264,11 @@ pub extern "system" fn CreateWindowExW(
     };
     hook(hwnd);
     hwnd
+}
+
+/// A window of the title's own, not a child or an owned one: the one it shows.
+fn top_level(parent: HWND, style: u32) -> bool {
+    parent.is_null() && style & wm::WS_CHILD == 0
 }
 
 /// `VICTORY_WINDOW_OFFSCREEN=1` (for unattended test runs): the title's top-level window is
@@ -294,8 +309,18 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
+    // The product's name is put in by `hook` (it is not ANSI).
     hook(hwnd);
     hwnd
+}
+
+/// Puts the product's name in the window's own text, whatever the title's procedure does with
+/// `WM_NCCREATE` and `WM_SETTEXT` (the default procedure is called straight). The frame-rate line
+/// (`victory_gpu`'s host) reads that text once and adds its part after it.
+fn retitle(hwnd: HWND) {
+    let title: Vec<u16> = victory_gpu::brand::window_title().encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a window this thread just created and a terminated text.
+    unsafe { wm::DefWindowProcW(hwnd, wm::WM_SETTEXT, 0, title.as_ptr() as LPARAM) };
 }
 
 /// A console title sizes its window to its render target (
@@ -392,6 +417,14 @@ fn hook(hwnd: HWND) {
             fullscreen(hwnd);
             english_input();
             capture_mouse(hwnd, true);
+            retitle(hwnd);
+            let icon = icon::set(hwnd);
+            tracing::info!(
+                hwnd = hwnd as usize,
+                title = victory_gpu::brand::window_title(),
+                icon,
+                "the title's window: the product's name and the game's icon"
+            );
         }
     }
 }
@@ -416,6 +449,19 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         english_input();
+    }
+    // The game's icon, whatever the title's procedure answers (another process asks this way).
+    if message == wm::WM_GETICON
+        && unsafe { wm::GetParent(hwnd) }.is_null()
+        && let Some(icon) = icon::asked(wparam)
+    {
+        return icon as LRESULT;
+    }
+    // The window's text is set by the default procedure, whatever the title's does with it
+    // (then the title's sees it as before).
+    if message == wm::WM_SETTEXT && unsafe { wm::GetParent(hwnd) }.is_null() {
+        // SAFETY: the message as sent, to the default procedure.
+        unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
     }
     match message {
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => {
@@ -760,6 +806,24 @@ mod tests {
             assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
             wm::DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn the_window_has_the_products_name_in_place_of_the_titles() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(0, w!("STATIC"), w!("Americas"), 0, 0, 0, 10, 10, null, null, null, std::ptr::null());
+        let child = CreateWindowExW(0, w!("STATIC"), w!("child"), wm::WS_CHILD, 0, 0, 5, 5, hwnd, null, null, std::ptr::null());
+        assert!(!hwnd.is_null() && !child.is_null());
+        let text = |hwnd: HWND| {
+            let mut text = [0u16; 64];
+            // SAFETY: our windows; the buffer holds 64 characters.
+            let n = unsafe { wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 64) };
+            String::from_utf16_lossy(&text[..n as usize])
+        };
+        assert_eq!(text(hwnd), victory_gpu::brand::window_title());
+        assert_eq!(text(child), "child");
+        // SAFETY: our windows.
+        unsafe { wm::DestroyWindow(hwnd) };
     }
 
     thread_local! {

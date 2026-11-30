@@ -18,6 +18,7 @@
 #[cfg(windows)]
 mod ahead;
 mod ambient;
+pub mod brand;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
