@@ -430,6 +430,8 @@ pub(super) fn sample() -> Option<PadState> {
             m.centered = displacement.is_some();
             d
         };
+        // Just after the F1 menu closed, what the mouse did there is not the game's.
+        let delta = if crate::modules::lifecycle::mouse_quiet() { [0, 0] } else { delta };
         m.update_look_with(
             delta,
             now,
@@ -440,7 +442,12 @@ pub(super) fn sample() -> Option<PadState> {
         );
         m.last = Some(now);
     }
-    let held = |vk: u8| super::is_key_down(vk) || scripted.contains(&vk);
+    // Just after the F1 menu closed, its mouse buttons are not the game's (a click that closed it).
+    let quiet = crate::modules::lifecycle::mouse_quiet();
+    let held = |vk: u8| {
+        let mouse_button = matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06);
+        (!(quiet && mouse_button) && super::is_key_down(vk)) || scripted.contains(&vk)
+    };
     let axes = b
         .axes
         .each_ref()

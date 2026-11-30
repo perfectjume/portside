@@ -176,13 +176,21 @@ struct MouseCapture {
 static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
 
+/// The F1 settings menu is open: the mouse is the menu's, free and shown.
+fn menu_open() -> bool {
+    victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+}
+
+/// Captures the mouse for `hwnd` (`active`), or lets it go. While the F1 menu is open it is let
+/// go (the clip released, the cursor's hides undone, the very count); closed, it is captured
+/// again as it was.
 fn capture_mouse(hwnd: HWND, active: bool) {
     if !enabled("VICTORY_MOUSE_CAPTURE") { return; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
         if active && !wm::GetParent(hwnd).is_null() { return; }
-        let active = active && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
+        let active = active && !menu_open() && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
         if !active {
             if state.window == hwnd as usize {
                 wm::ClipCursor(std::ptr::null());
@@ -212,6 +220,12 @@ fn capture_mouse(hwnd: HWND, active: bool) {
 pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
     if !enabled("VICTORY_MOUSE_CAPTURE") { return None; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // The F1 menu has the mouse (open, or just closed): no motion, and no warping it to the
+    // middle.
+    if mouse_quiet() {
+        state.reference = None;
+        return Some((0, 0));
+    }
     // SAFETY: sampling and warping serialize with capture/focus messages.
     unsafe {
         if state.window == 0 || wm::GetForegroundWindow() as usize != state.window { return None; }
@@ -418,14 +432,198 @@ fn hook(hwnd: HWND) {
             english_input();
             capture_mouse(hwnd, true);
             retitle(hwnd);
-            let icon = icon::set(hwnd);
+            TITLE_WINDOW.store(hwnd as usize, Ordering::Relaxed);
+            victory_gpu::pointer::on_menu(menu_shown);
+            // The icons are made on a thread of their own (the splash takes a while to read);
+            // the window is told when they are there.
+            let window = hwnd as usize;
+            let _ = std::thread::Builder::new().name("victory window icon".into()).spawn(move || {
+                if icon::made() {
+                    // SAFETY (the block around): a message of ours to a window of this process
+                    // (gone: refused).
+                    wm::PostMessageW(window as HWND, WM_VICTORY, ICONS_MADE, 0);
+                }
+            });
             tracing::info!(
                 hwnd = hwnd as usize,
                 title = victory_gpu::brand::window_title(),
-                icon,
-                "the title's window: the product's name and the game's icon"
+                "the title's window: the product's name (and, once made, the game's icon)"
             );
         }
+    }
+}
+
+/// Our own message to the title's window: `wparam` says what (the procedure answers it, the
+/// title's never sees it).
+const WM_VICTORY: u32 = wm::WM_APP + 0x0A1;
+/// The game's icons are made: they are set on the window.
+const ICONS_MADE: usize = 1;
+/// The F1 menu opened or closed: the mouse is captured again, or let go.
+const MENU_SHOWN: usize = 2;
+
+/// The title's top-level window (the last one made).
+static TITLE_WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+/// The F1 menu opened or closed (on the presenting thread): the title's window, on its own
+/// thread, lets the mouse go or takes it again. Closed, the game is kept from the mouse a moment
+/// longer ([`mouse_quiet`]).
+fn menu_shown(open: bool) {
+    if !open {
+        QUIET_UNTIL_MS.store(now_ms() + QUIET_AFTER_MENU_MS, Ordering::Release);
+    }
+    let window = TITLE_WINDOW.load(Ordering::Relaxed);
+    if window != 0 {
+        // SAFETY: a message of ours to a window of this process (gone: refused).
+        unsafe { wm::PostMessageW(window as HWND, WM_VICTORY, MENU_SHOWN, 0) };
+    }
+}
+
+/// After the F1 menu closes, the game is kept from the mouse this long (a frame or two: what was
+/// done to close it, a click, a move, is not the game's).
+const QUIET_AFTER_MENU_MS: u64 = 150;
+static QUIET_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// The mouse is the F1 menu's: it is open, or it closed a moment ago. The game gets no mouse
+/// motion, button or wheel meanwhile (`gameinput`: the mouse device, the mouse and keyboard pad,
+/// the raw camera; and its own window messages, [`PeekMessageA`]).
+pub(super) fn mouse_quiet() -> bool {
+    menu_open() || now_ms() < QUIET_UNTIL_MS.load(Ordering::Acquire)
+}
+
+/// A mouse report from raw input (`gameinput`'s pump, on its thread; `flags` its button flags,
+/// `wheel` its wheel's turn): while the F1 menu is open and our window is in front, its clicks
+/// (when the button comes up, having gone down in the menu) and its wheel are the menu's.
+pub(super) fn menu_raw_mouse(flags: u32, wheel: i16) {
+    use victory_gpu::pointer::{Pointer, Press, push};
+    use wm::{RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL};
+    static IN_MENU: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    let buttons = RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_UP;
+    if flags & (buttons | RI_MOUSE_WHEEL) == 0 {
+        return;
+    }
+    let open = menu_open();
+    let log = victory_gpu::pointer::log_on();
+    if !open && !log && !IN_MENU.iter().any(|b| b.load(Ordering::Relaxed)) {
+        return;
+    }
+    let (place, front) = cursor_place();
+    // Raw input reports the buttons as they are made; the player may have swapped them.
+    // SAFETY: a plain query.
+    let swapped = unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) } != 0;
+    let made = [(RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP), (RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP)];
+    for (i, press) in [Press::Left, Press::Right].into_iter().enumerate() {
+        let (down, up) = made[if swapped { 1 - i } else { i }];
+        if flags & down != 0 {
+            IN_MENU[i].store(open && front, Ordering::Relaxed);
+            if log && open {
+                tracing::info!(press = ?press, front, "settings menu: raw mouse button down");
+            }
+        }
+        if flags & up != 0 {
+            let in_menu = IN_MENU[i].swap(false, Ordering::Relaxed);
+            let taken = in_menu && open && front;
+            if taken {
+                push(Pointer { press, x: place.0, y: place.1 });
+            }
+            if log && (open || in_menu) {
+                let why = if taken { "taken" } else if !open { "not taken: the menu closed" } else if !front { "not taken: another window in front" } else { "not taken: it went down outside the menu" };
+                tracing::info!(press = ?press, x = place.0, y = place.1, why, "settings menu: raw mouse click");
+            }
+        }
+    }
+    if flags & RI_MOUSE_WHEEL != 0 && open {
+        let taken = front;
+        if taken {
+            push(Pointer { press: Press::Wheel(i32::from(wheel)), x: place.0, y: place.1 });
+        }
+        if log {
+            tracing::info!(wheel, why = if taken { "taken" } else { "not taken: another window in front" }, "settings menu: raw mouse wheel");
+        }
+    }
+}
+
+/// Where the cursor is in our window in front (parts of its client area), and whether one of
+/// ours is in front.
+fn cursor_place() -> ((f32, f32), bool) {
+    // SAFETY: plain queries; room for the answers.
+    unsafe {
+        let front = wm::GetForegroundWindow();
+        let mut process = 0;
+        wm::GetWindowThreadProcessId(front, &mut process);
+        if front.is_null() || process != std::process::id() {
+            return ((-1.0, -1.0), false);
+        }
+        let (mut point, mut area) = (POINT::default(), RECT::default());
+        if wm::GetCursorPos(&mut point) == 0
+            || windows_sys::Win32::Graphics::Gdi::ScreenToClient(front, &mut point) == 0
+            || wm::GetClientRect(front, &mut area) == 0
+            || area.right <= 0
+            || area.bottom <= 0
+        {
+            return ((-1.0, -1.0), true);
+        }
+        (((point.x as f32 + 0.5) / area.right as f32, (point.y as f32 + 0.5) / area.bottom as f32), true)
+    }
+}
+
+/// The title's message loop: while the F1 menu has the mouse ([`mouse_quiet`]), its mouse
+/// messages are taken out of the queue and not given (the title read them in its loop, behind
+/// the open menu); every other message as the host's gives it.
+pub extern "system" fn PeekMessageA(msg: *mut wm::MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> windows_sys::core::BOOL {
+    loop {
+        // SAFETY: the title's own arguments, forwarded.
+        let got = unsafe { wm::PeekMessageA(msg, hwnd, min, max, remove) };
+        if got == 0 || msg.is_null() || !mouse_quiet() {
+            return got;
+        }
+        // SAFETY: a message was written there.
+        let message = unsafe { (*msg).message };
+        if !(wm::WM_MOUSEFIRST..=wm::WM_MOUSELAST).contains(&message) {
+            return got;
+        }
+        if remove & wm::PM_REMOVE == 0 {
+            // Looked at, not taken: taken out, so the next look finds what comes after it.
+            let mut gone = wm::MSG::default();
+            // SAFETY: room for the message; the same window and kind.
+            unsafe { wm::PeekMessageA(&mut gone, hwnd, message, message, wm::PM_REMOVE) };
+        }
+        if message == wm::WM_MOUSEWHEEL && menu_open() && !victory_core::raw_mouse::raw_input_ready() {
+            // SAFETY: as above.
+            let wparam = unsafe { (*msg).wParam };
+            menu_mouse(message, wparam);
+        }
+        if victory_gpu::pointer::log_on() && message != wm::WM_MOUSEMOVE {
+            tracing::info!(message = format_args!("{message:#06x}"), "settings menu: a mouse message kept from the title");
+        }
+    }
+}
+
+/// While the F1 menu is open, the mouse's messages to the window are kept from the title (`None`:
+/// not a mouse message). The menu reads the cursor and the buttons itself (`victory_gpu`'s menu
+/// key thread: the title's own loop takes the messages to the window, and only the first ever
+/// reached the menu), and the wheel from raw input (`gameinput`); from here only the wheel, and
+/// only where raw input could not be had.
+fn menu_mouse(message: u32, wparam: WPARAM) -> Option<LRESULT> {
+    match message {
+        wm::WM_MOUSEWHEEL => {
+            if !victory_core::raw_mouse::raw_input_ready() {
+                victory_gpu::pointer::push(victory_gpu::pointer::Pointer {
+                    press: victory_gpu::pointer::Press::Wheel(i32::from((wparam >> 16) as u16 as i16)),
+                    x: -1.0,
+                    y: -1.0,
+                });
+            }
+            Some(0)
+        }
+        wm::WM_MOUSEMOVE | wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_LBUTTONDBLCLK | wm::WM_RBUTTONDOWN
+        | wm::WM_RBUTTONUP | wm::WM_RBUTTONDBLCLK | wm::WM_MBUTTONDOWN | wm::WM_MBUTTONUP | wm::WM_MBUTTONDBLCLK
+        | wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP | wm::WM_XBUTTONDBLCLK | wm::WM_MOUSEHWHEEL => Some(0),
+        _ => None,
     }
 }
 
@@ -435,17 +633,41 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_VICTORY {
+        match wparam {
+            ICONS_MADE => {
+                icon::set(hwnd);
+            }
+            MENU_SHOWN => {
+                capture_mouse(hwnd, true);
+                // The cursor as the menu wants it now, not at the next move.
+                if menu_open() || super::gameinput::mnk::enabled() {
+                    // SAFETY: on the window's thread.
+                    unsafe { wm::SetCursor(if menu_open() { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() }) };
+                }
+            }
+            _ => {}
+        }
+        return 0;
+    }
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
-        && super::gameinput::mnk::enabled()
+        && (menu_open() || super::gameinput::mnk::enabled())
         && unsafe { wm::GetForegroundWindow() } == hwnd
     {
-        // F1 open: the arrow, for the mouse is free then.
-        let menu = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        // F1 open: the arrow, for the mouse is free then (with mouse and keyboard play, none
+        // while it is closed).
         unsafe {
-            wm::SetCursor(if menu { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
+            wm::SetCursor(if menu_open() { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) } else { std::ptr::null_mut() })
         };
         return 1;
+    }
+    // F1 open: the mouse is the menu's.
+    if menu_open()
+        && unsafe { wm::GetParent(hwnd) }.is_null()
+        && let Some(answer) = menu_mouse(message, wparam)
+    {
+        return answer;
     }
     if message == wm::WM_SETFOCUS {
         english_input();
@@ -624,6 +846,8 @@ pub(crate) fn module() -> HleModule {
         dlls: &[
             "api-ms-win-core-psm-appnotify-*",
             "ext-ms-win-rtcore-ntuser-window-*",
+            // Only `PeekMessageA` (the F1 menu's mouse); the rest is the host's.
+            "ext-ms-win-rtcore-ntuser-message-*",
         ],
         exports: vec![
             hle_export!(RegisterAppStateChangeNotification),
@@ -632,6 +856,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(UnregisterAppConstrainedChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
+            hle_export!(PeekMessageA),
         ],
     }
 }
@@ -824,6 +1049,37 @@ mod tests {
         assert_eq!(text(child), "child");
         // SAFETY: our windows.
         unsafe { wm::DestroyWindow(hwnd) };
+    }
+
+    /// While the menu has the mouse (here: it closed a moment ago), the title's message loop gets
+    /// every message but the mouse's; after that, the mouse's too.
+    #[test]
+    fn the_titles_mouse_messages_are_kept_while_the_menu_has_the_mouse() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(0, w!("STATIC"), w!("loop"), 0, 0, 0, 10, 10, null, null, null, std::ptr::null());
+        assert!(!hwnd.is_null());
+        let mut msg = wm::MSG::default();
+        // SAFETY: our window, on this thread; room for the messages.
+        unsafe {
+            while wm::PeekMessageW(&mut msg, hwnd, 0, 0, wm::PM_REMOVE) != 0 {}
+            wm::PostMessageW(hwnd, wm::WM_LBUTTONDOWN, 1, 0);
+            wm::PostMessageW(hwnd, wm::WM_MOUSEWHEEL, 120 << 16, 0);
+            wm::PostMessageW(hwnd, wm::WM_USER + 7, 0, 0);
+            menu_shown(false);
+            assert!(mouse_quiet());
+            // Looked at without taking: the mouse's are taken out all the same.
+            assert_ne!(PeekMessageA(&mut msg, hwnd, 0, 0, 0), 0);
+            assert_eq!(msg.message, wm::WM_USER + 7);
+            assert_ne!(PeekMessageA(&mut msg, hwnd, 0, 0, wm::PM_REMOVE), 0);
+            assert_eq!(msg.message, wm::WM_USER + 7);
+            while wm::PeekMessageW(&mut msg, hwnd, 0, 0, wm::PM_REMOVE) != 0 {}
+            QUIET_UNTIL_MS.store(0, Ordering::Release);
+            assert!(!mouse_quiet());
+            wm::PostMessageW(hwnd, wm::WM_LBUTTONDOWN, 1, 0);
+            assert_ne!(PeekMessageA(&mut msg, hwnd, 0, 0, wm::PM_REMOVE), 0);
+            assert_eq!(msg.message, wm::WM_LBUTTONDOWN);
+            wm::DestroyWindow(hwnd);
+        }
     }
 
     thread_local! {

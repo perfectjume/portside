@@ -7,6 +7,12 @@
 //! shown the title sees no keyboard (`crate::SETTINGS_MENU_OPEN`, read by the
 //! input module); a pad still works.
 //!
+//! The mouse works it too (`Menu::pointed`): the title's window lets the mouse go and shows
+//! the cursor while the menu is open, and sends it what the mouse does (`crate::pointer`)
+//! instead of the title. Over a line it picks it, a click on a value changes it (‹ or › by the
+//! half clicked), on a switch turns it, on an action runs it; the wheel scrolls; the right
+//! button is Esc.
+//!
 //! The settings are read once at start, so a change is saved at once (as well as by the save
 //! lines) to the file
 //! `VICTORY_MENU_FILE` names (`scripts\play-foxhound.ps1` sets it to
@@ -40,7 +46,8 @@ use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
 
 mod look;
-use look::{Key, Line, Look, Rate, View};
+use crate::pointer::Press;
+use look::{Hit, Key, Line, Look, Rate, View};
 
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
@@ -434,6 +441,16 @@ fn shown_value(item: &Item, value: &str) -> String {
     }
 }
 
+/// `VICTORY_MENU_MOUSE_LOG=1`: the log has a line for each thing the mouse does to the menu (where,
+/// over what, and what came of it).
+fn mouse_log() -> bool {
+    crate::pointer::log_on()
+}
+
+/// Marks a key in [`keys`] the mouse pressed (a click on a value, a switch, an action; the right
+/// button's Esc): handled as the key is, but it does not end the wheel's scroll.
+const MOUSE_KEY: u16 = 0x8000;
+
 /// Keys pressed, gathered on a thread of their own every 10 ms: a frame
 /// lasts 50 ms and more, and a short press would fall between two frames.
 fn keys() -> &'static Mutex<Vec<u16>> {
@@ -442,6 +459,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
             const WATCHED: [u16; 9] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_BACK, VK_DELETE];
             let mut was = [false; WATCHED.len()];
+            let mut mouse = MousePoll::default();
             let mut scripted = scripted_menu_keys();
             let began = std::time::Instant::now();
             loop {
@@ -453,7 +471,9 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                 }
                 let mut process = 0;
                 // SAFETY: plain queries; room for the answer.
-                unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+                let foreground = unsafe { GetForegroundWindow() };
+                // SAFETY: as above.
+                unsafe { GetWindowThreadProcessId(foreground, &mut process) };
                 let ours = process == std::process::id();
                 for (i, &vk) in WATCHED.iter().enumerate() {
                     // SAFETY: a plain query.
@@ -463,10 +483,81 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                     }
                     was[i] = down;
                 }
+                mouse.poll(ours.then_some(foreground));
             }
         });
         Mutex::new(Vec::new())
     })
+}
+
+/// The mouse as the key thread reads it every 10 ms while the menu is open and our window is in
+/// front: where the cursor is, and the buttons (the title's window does not pass on every mouse
+/// message: its own loop takes them, and only the first ever reached the menu; the cursor and
+/// the buttons' state are always there). What it finds goes to [`crate::pointer`] as the
+/// window's procedure would have sent it; the wheel comes from raw input (`victory-hle`).
+#[derive(Default)]
+struct MousePoll {
+    /// The cursor's place in the window's client area when last seen.
+    at: Option<(i32, i32)>,
+    /// The buttons (left, right, as the player has them) when last read, and whether each went
+    /// down while the menu was open (a click counts when it comes up again).
+    down: [bool; 2],
+    in_menu: [bool; 2],
+}
+
+impl MousePoll {
+    fn poll(&mut self, window: Option<windows_sys::Win32::Foundation::HWND>) {
+        use crate::pointer::{Pointer, push};
+        use windows::Win32::Foundation::{HWND, POINT, RECT};
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetSystemMetrics, SM_SWAPBUTTON};
+        let open = Self::menu_open();
+        // GetAsyncKeyState reads the buttons as they are made, not as the player swapped them.
+        // SAFETY: a plain query.
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        let (left, right) = if swapped { (0x02, 0x01) } else { (0x01, 0x02) };
+        // With the mouse's raw input the clicks come from there (`victory-hle`), not from here.
+        let raw = crate::pointer::raw_buttons();
+        // SAFETY: plain queries.
+        let down = [left, right].map(|vk| !raw && window.is_some() && unsafe { GetAsyncKeyState(vk) } < 0);
+        let place = window.filter(|_| open).and_then(|w| {
+            let w = HWND(w);
+            let (mut point, mut area) = (POINT::default(), RECT::default());
+            // SAFETY: plain queries about a window of ours; room for the answers.
+            unsafe {
+                GetCursorPos(&mut point).ok()?;
+                ScreenToClient(w, &mut point).ok().ok()?;
+                GetClientRect(w, &mut area).ok()?;
+            }
+            (area.right > 0 && area.bottom > 0).then(|| {
+                ((point.x, point.y), (point.x as f32 + 0.5) / area.right as f32, (point.y as f32 + 0.5) / area.bottom as f32)
+            })
+        });
+        match place {
+            Some((point, x, y)) => {
+                if self.at != Some(point) {
+                    self.at = Some(point);
+                    push(Pointer { press: crate::pointer::Press::Move, x, y });
+                }
+                for (i, press) in [crate::pointer::Press::Left, crate::pointer::Press::Right].into_iter().enumerate() {
+                    if self.down[i] && !down[i] && self.in_menu[i] {
+                        push(Pointer { press, x, y });
+                    }
+                }
+            }
+            None => self.at = None,
+        }
+        for i in 0..2 {
+            if down[i] && !self.down[i] {
+                self.in_menu[i] = open && place.is_some();
+            }
+        }
+        self.down = down;
+    }
+
+    fn menu_open() -> bool {
+        crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+    }
 }
 
 /// `VICTORY_MENU_KEYS=<seconds>:<key>,...` (tests; unset: none): menu keys pressed that many seconds after
@@ -727,15 +818,17 @@ impl Menu {
         if let Some(b) = &self.binds {
             return self.bind_view(b);
         }
-        let (mut lines, mut picked) = (Vec::new(), 0);
+        let (mut lines, mut picked, mut targets) = (Vec::new(), 0, Vec::new());
         for row in self.rows() {
             if let Some(name) = heading(row) {
                 lines.push(Line::Heading(name));
+                targets.push(None);
             }
             let is = row == self.at;
             if is {
                 picked = lines.len();
             }
+            targets.push(Some(row));
             lines.push(match ITEMS.get(row) {
                 Some(item) => {
                     let value = &self.values[row];
@@ -759,20 +852,24 @@ impl Menu {
             note: if self.note.is_empty() { NOTE_LEGEND.to_owned() } else { self.note.clone() },
             status: !self.note.is_empty(),
             link: REPO,
+            targets,
+            first: self.look.first(),
         }
     }
 
     /// The key bindings, as [`Menu::bind_lines`] has them.
     fn bind_view(&self, b: &binds::Binds) -> View {
-        let (mut lines, mut picked) = (vec![Line::Heading("CONTROLS")], 0);
+        let (mut lines, mut picked, mut targets) = (vec![Line::Heading("CONTROLS")], 0, vec![None]);
         for row in 0..binds::ROWS.len() + 2 {
             if row == binds::ROWS.len() {
                 lines.push(Line::Heading("OPTIONS"));
+                targets.push(None);
             }
             let is = row == b.at;
             if is {
                 picked = lines.len();
             }
+            targets.push(Some(row));
             lines.push(match binds::ROWS.get(row) {
                 Some(&(name, label)) => {
                     let value = b.value(name);
@@ -797,14 +894,17 @@ impl Menu {
             note: if self.note.is_empty() { BINDS_SAVED_LIVE.to_owned() } else { self.note.clone() },
             status: !self.note.is_empty(),
             link: REPO,
+            targets,
+            first: self.look.first(),
         }
     }
 
     /// The saves IMPORT SAVE lists, as [`Menu::pick_lines`] has them.
     fn pick_view(&self) -> View {
-        let mut lines = Vec::new();
+        let (mut lines, mut targets) = (Vec::new(), Vec::new());
         if self.imports.is_empty() {
             lines.push(Line::Info(PICK_NONE.trim_start()));
+            targets.push(None);
         }
         let mut picked = 0;
         for row in 0..=self.imports.len() {
@@ -812,6 +912,7 @@ impl Menu {
             if is {
                 picked = lines.len();
             }
+            targets.push(Some(row));
             lines.push(match self.imports.get(row) {
                 Some(name) => Line::Save { name: shown_name(name) },
                 None => Line::Action { text: PICK_BACK },
@@ -826,6 +927,8 @@ impl Menu {
             note: if self.note.is_empty() { format!("{} IN SAVES", self.imports.len()) } else { self.note.clone() },
             status: !self.note.is_empty(),
             link: REPO,
+            targets,
+            first: self.look.first(),
         }
     }
 
@@ -1195,16 +1298,133 @@ impl Menu {
         }
     }
 
-    /// A frame was presented: the keys pressed since the last one.
+    /// A frame was presented: the keys pressed since the last one, and the mouse; then whoever
+    /// asked is told whether the menu is open (the title's window lets the mouse go while it is).
     pub(super) fn frame(&mut self) {
+        self.keyed();
+        self.pointed();
+        crate::pointer::shown(Self::open());
+    }
+
+    /// The mouse since the last frame (while the menu is open): over a line it picks it (the
+    /// highlight glides there), a click on a setting's value changes it the way of its half (‹ or
+    /// ›), on a switch turns it, on an action, a key binding or a save runs it as Enter would;
+    /// the wheel scrolls the list; the right button is Esc. Off the panel the mouse does nothing.
+    /// What it does goes through the keys' own handling (`MOUSE_KEY`), so it does just what the
+    /// keys do. A key binding waiting for its key takes the mouse's buttons as keys instead.
+    fn pointed(&mut self) {
+        let events = crate::pointer::take();
+        if events.is_empty() {
+            return;
+        }
+        let waiting = self.binds.as_ref().is_some_and(|b| b.waiting.is_some());
+        if !Self::open() || waiting {
+            if mouse_log() {
+                for event in &events {
+                    tracing::info!(press = ?event.press, x = event.x, y = event.y, open = Self::open(), waiting, "settings menu: the mouse (not taken)");
+                }
+            }
+            return;
+        }
+        let press = |vk: u16| keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk | MOUSE_KEY);
+        for event in events {
+            let hit = self.look.hit(event.x, event.y);
+            let did = match event.press {
+                Press::Wheel(delta) => {
+                    let view = self.view();
+                    if self.look.wheel(delta, &view) {
+                        self.changed = true;
+                        "scrolled"
+                    } else {
+                        "scrolled no further"
+                    }
+                }
+                Press::Right => {
+                    press(VK_ESCAPE);
+                    "Esc"
+                }
+                Press::Move => match hit.line() {
+                    Some(line) if self.look.hovered(line) => {
+                        if self.point(line) { "picked the line" } else { "over a heading" }
+                    }
+                    Some(_) => "the same line",
+                    None => {
+                        self.look.off_lines();
+                        "off the lines"
+                    }
+                },
+                Press::Left => match hit {
+                    Hit::Value(line, step) => {
+                        if self.point(line) {
+                            press(if step < 0 { VK_LEFT } else { VK_RIGHT });
+                            if step < 0 { "Left" } else { "Right" }
+                        } else {
+                            "nothing"
+                        }
+                    }
+                    Hit::Switch(line) => {
+                        if self.point(line) {
+                            press(VK_RIGHT);
+                            "Right (the switch)"
+                        } else {
+                            "nothing"
+                        }
+                    }
+                    Hit::Line(line) => {
+                        let runs = matches!(self.view().lines.get(line), Some(Line::Action { .. } | Line::Keys { .. } | Line::Save { .. }));
+                        match (self.point(line), runs) {
+                            (true, true) => {
+                                press(VK_RETURN);
+                                "picked the line, Enter"
+                            }
+                            (true, false) => "picked the line",
+                            _ => "nothing",
+                        }
+                    }
+                    Hit::Panel | Hit::Away => "nothing",
+                },
+            };
+            if mouse_log() {
+                tracing::info!(press = ?event.press, x = event.x, y = event.y, hit = ?hit, did, "settings menu: the mouse");
+            }
+        }
+    }
+
+    /// Picks what line `line` of the view shows, as Up/Down would have: whether it is one to pick.
+    fn point(&mut self, line: usize) -> bool {
+        let Some(&Some(target)) = self.view().targets.get(line) else { return false };
+        let before = (self.at, self.import_at, self.binds.as_ref().map(|b| b.at));
+        if self.picking {
+            self.import_at = target;
+        } else if let Some(b) = self.binds.as_mut() {
+            b.at = target;
+        } else {
+            self.at = target;
+        }
+        if before != (self.at, self.import_at, self.binds.as_ref().map(|b| b.at)) {
+            // As a key moving off it would: a second Enter asked for is not given.
+            if [CONFIRM_PRELOAD, CONFIRM_IMPORT, CONFIRM_BINDS_RESET].contains(&self.note.as_str()) {
+                self.note.clear();
+            }
+            self.changed = true;
+        }
+        true
+    }
+
+    /// The keys pressed since the last frame.
+    fn keyed(&mut self) {
         self.warmup();
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
         if pressed.is_empty() {
             self.hear_binding();
             return;
         }
+        // A key of the keyboard moves the list to the line picked again (the wheel's scroll ends).
+        if pressed.iter().any(|vk| vk & MOUSE_KEY == 0) {
+            self.look.follow();
+        }
         let mut started_listen = false;
-        for vk in pressed {
+        for vk in pressed.into_iter().map(|vk| vk & !MOUSE_KEY) {
             let open = Self::open();
             // Esc in the key bindings: a wait for a key ends, else back to the settings.
             if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
@@ -2220,6 +2440,38 @@ mod tests {
             assert_eq!(view.lines.len(), 41);
             assert!(!matches!(view.lines[view.picked], Line::Heading(_)) && view.window().contains(&view.picked));
         }
+    }
+
+    /// The mouse picks what a line shows as Up/Down would (a heading: nothing), in each list;
+    /// moving off a line drops a second Enter asked for, as a key would.
+    #[test]
+    fn the_mouse_picks_lines_as_the_keys_do() {
+        let mut menu = menu_at(0);
+        let view = menu.view();
+        assert_eq!(view.targets.len(), view.lines.len());
+        assert!(!menu.point(0), "a heading");
+        assert!(menu.point(1));
+        assert_eq!(menu.at, 0);
+        let preload = view.targets.iter().position(|t| *t == Some(ITEMS.len() + PRELOAD)).expect("its line");
+        menu.at = ITEMS.len() + PRELOAD;
+        CONFIRM_PRELOAD.clone_into(&mut menu.note);
+        assert!(menu.point(preload));
+        assert_eq!(menu.note, CONFIRM_PRELOAD, "the same line: still asked");
+        assert!(menu.point(1));
+        assert!(menu.note.is_empty());
+        // The key bindings: a heading first.
+        menu.binds = Some(binds::Binds::of(binds::DEFAULT_INI));
+        assert!(!menu.point(0));
+        assert!(menu.point(3));
+        assert_eq!(menu.binds.as_ref().expect("shown").at, 2);
+        // The saves.
+        menu.binds = None;
+        menu.picking = true;
+        menu.imports = vec!["a.zip".to_owned(), "b.zip".to_owned()];
+        assert!(menu.point(1));
+        assert_eq!(menu.import_at, 1);
+        assert!(menu.point(2), "the line back");
+        assert_eq!(menu.import_at, 2);
     }
 
     /// The panel and the pill are made (on a PC with Segoe UI) at the sizes the layout gives.

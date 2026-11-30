@@ -76,15 +76,61 @@ pub(super) struct View {
     pub(super) note: String,
     pub(super) status: bool,
     pub(super) link: &'static str,
+    /// What picking each line picks (the menu's row, binding or save; `None`: a heading or a
+    /// word, not picked).
+    pub(super) targets: Vec<Option<usize>>,
+    /// The first line shown where the wheel scrolled the list (`None`: about the line picked).
+    pub(super) first: Option<usize>,
 }
 
 impl View {
-    /// The lines shown: the one picked in the middle, but at the ends.
+    /// The lines shown: where the wheel scrolled them, else the one picked in the middle, but at
+    /// the ends.
     pub(super) fn window(&self) -> std::ops::Range<usize> {
         let total = self.lines.len();
-        let first = self.picked.saturating_sub(SLOTS / 2).min(total.saturating_sub(SLOTS));
+        let most = total.saturating_sub(SLOTS);
+        let first = self.first.unwrap_or_else(|| self.picked.saturating_sub(SLOTS / 2)).min(most);
         first..(first + SLOTS).min(total)
     }
+}
+
+/// Where the mouse is over the menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Hit {
+    /// Off the panel.
+    Away,
+    /// On the panel, not on a line.
+    Panel,
+    /// On line `0` of the view, not on its value.
+    Line(usize),
+    /// On the value of a setting on line `0`: its left half (-1, ‹) or its right (+1, ›).
+    Value(usize, isize),
+    /// On the switch of a setting on line `0`.
+    Switch(usize),
+}
+
+impl Hit {
+    /// The line it is on, if any.
+    pub(super) fn line(self) -> Option<usize> {
+        match self {
+            Hit::Line(l) | Hit::Value(l, _) | Hit::Switch(l) => Some(l),
+            Hit::Away | Hit::Panel => None,
+        }
+    }
+}
+
+/// Where the menu's picture was put last, and where its lines and values were in it: what the
+/// mouse is matched against.
+struct Layout {
+    /// Its top left corner in the swap chain's buffer, and the buffer's size.
+    origin: (f32, f32),
+    size: (f32, f32),
+    u: f32,
+    /// The first line shown (a fraction while scrolling), and how many lines.
+    scroll: f32,
+    lines: usize,
+    /// Each setting's value drawn: its line, its left and right in the picture, a switch.
+    values: Vec<(usize, f32, f32, bool)>,
 }
 
 /// The frame rate for the pill: tenths of a frame a second, and frames shown for each rendered.
@@ -843,11 +889,12 @@ fn menu_base(ty: &mut Type, u: f32) -> Canvas {
 #[cfg(test)]
 pub(super) fn menu_picture(view: &View, ty: &mut Type, u: f32, base: &mut Option<Canvas>) -> Canvas {
     let now = Instant::now();
-    menu_frame(view, ty, u, base, &MenuMotion::new(view, now, true), now)
+    menu_frame(view, ty, u, base, &MenuMotion::new(view, now, true), now).0
 }
 
-/// The menu as `view` has it, with what moves where it is at `now`.
-fn menu_frame(view: &View, ty: &mut Type, u: f32, base: &mut Option<Canvas>, m: &MenuMotion, now: Instant) -> Canvas {
+/// The menu as `view` has it, with what moves where it is at `now`; and where each setting's
+/// value is in it (its line, left, right, a switch).
+fn menu_frame(view: &View, ty: &mut Type, u: f32, base: &mut Option<Canvas>, m: &MenuMotion, now: Instant) -> (Canvas, Vec<(usize, f32, f32, bool)>) {
     let mut cv = base.get_or_insert_with(|| menu_base(ty, u)).clone();
     let o = (MARGIN * u).round();
     let at = |x: f32| o + x * u;
@@ -883,6 +930,7 @@ fn menu_frame(view: &View, ty: &mut Type, u: f32, base: &mut Option<Canvas>, m: 
     }
     let first = (scroll.floor() as usize).saturating_sub(1);
     let last = ((scroll + SLOTS as f32).ceil() as usize + 1).min(view.lines.len());
+    let mut values = Vec::new();
     for i in first..last {
         let k = i as f32 - scroll;
         let y = k * slot;
@@ -897,7 +945,10 @@ fn menu_frame(view: &View, ty: &mut Type, u: f32, base: &mut Option<Canvas>, m: 
         let dx = (1.0 - e) * ENTER_SLIDE * u;
         // As near the highlight as it is, the line's letters light up.
         let near = (1.0 - (i as f32 - picked).abs()).clamp(0.0, 1.0);
-        row(&mut layer, ty, u, &view.lines[i], near, (dx + INSET * u, lw as f32 - INSET * u + dx), (y, y + slot), moved);
+        let value = row(&mut layer, ty, u, &view.lines[i], near, (dx + INSET * u, lw as f32 - INSET * u + dx), (y, y + slot), moved);
+        if let Some((x0, x1, switch)) = value {
+            values.push((i, x0 + left.round(), x1 + left.round(), switch));
+        }
     }
     layer.alpha = 1.0;
     let fade = 16.0 * u;
@@ -967,13 +1018,15 @@ fn menu_frame(view: &View, ty: &mut Type, u: f32, base: &mut Option<Canvas>, m: 
         let end = text(&mut cv, ty, F::Small, x + w + 7.0 * u, (mid + ty.cap(F::Small) / 2.0).round(), key.does, MUTED, 0.3 * u);
         x = end + 20.0 * u;
     }
-    cv
+    (cv, values)
 }
 
 /// A line of the list between `top` and `bottom`, its text between `tx0` and `tx1`; `near`: how
-/// near the highlight it is (1: under it); `moved`: a value changing, and how far along.
+/// near the highlight it is (1: under it); `moved`: a value changing, and how far along. A
+/// setting's value: where it was drawn (left, right, a switch).
 #[allow(clippy::too_many_arguments)]
-fn row(cv: &mut Canvas, ty: &mut Type, u: f32, line: &Line, near: f32, (tx0, tx1): (f32, f32), (top, bottom): (f32, f32), moved: Option<(&Moved, f32)>) {
+fn row(cv: &mut Canvas, ty: &mut Type, u: f32, line: &Line, near: f32, (tx0, tx1): (f32, f32), (top, bottom): (f32, f32), moved: Option<(&Moved, f32)>) -> Option<(f32, f32, bool)> {
+    let mut drawn = None;
     let mid = (top + bottom) / 2.0;
     let ink = mix(DIM, TEXT, near);
     let label_base = (mid + ty.cap(F::Label) / 2.0).round();
@@ -1045,6 +1098,7 @@ fn row(cv: &mut Canvas, ty: &mut Type, u: f32, line: &Line, near: f32, (tx0, tx1
             };
             let label = fit(ty, F::Label, label, 0.0, value_left - 16.0 * u - tx0);
             text(cv, ty, F::Label, tx0, label_base, &label, ink, 0.0);
+            drawn = Some((value_left, right, on.is_some()));
         }
         Line::Action { text: words, .. } => {
             let close = tx1 - CHEVRON_W * u / 2.0;
@@ -1079,6 +1133,7 @@ fn row(cv: &mut Canvas, ty: &mut Type, u: f32, line: &Line, near: f32, (tx0, tx1
             text(cv, ty, F::Small, tx0, (mid + ty.cap(F::Small) / 2.0).round(), &words, MUTED, 0.2 * u);
         }
     }
+    drawn
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1181,6 +1236,8 @@ enum Bit {
     Dot(Rgba),
     Bar,
     Words(F, String, Rgba, f32),
+    /// Words on a small accent-coloured pill.
+    Badge(String),
     Graph(Rgba),
 }
 
@@ -1192,21 +1249,27 @@ pub(super) fn pill_picture(rate: Rate, ty: &mut Type, u: f32) -> Canvas {
 
 /// The pill, with room for its shadow around it ([`PILL_MARGIN`]); `base` keeps its shadow and
 /// body for the width they were made for (its numbers change far more often than their width).
+/// The big numbers are the frames shown, a second and each; with frame generation an accent
+/// badge says how many are shown for each rendered (FG 2X), and after it the frames rendered, a
+/// second and each. Its colour is the rendered frames' time (what the game itself makes).
 fn pill_frame(p: &PillShown, ty: &mut Type, u: f32, base: &mut Option<(usize, Canvas)>) -> Canvas {
-    let fps = p.fps.max(0.1);
-    let colour = status((1000.0 / fps) as f32);
+    let rendered = p.fps.max(0.1);
+    let shown = rendered * f64::from(p.per.max(1));
+    let colour = status((1000.0 / rendered) as f32);
     let mut bits = vec![
         (0.0, Bit::Dot(colour)),
-        (9.0, Bit::Words(F::Big, format!("{fps:.1}"), TEXT, 0.0)),
+        (9.0, Bit::Words(F::Big, format!("{shown:.1}"), TEXT, 0.0)),
         (4.0, Bit::Words(F::Unit, "FPS".to_owned(), MUTED, 0.8 * u)),
         (11.0, Bit::Bar),
-        (11.0, Bit::Words(F::Big, format!("{:.1}", 1000.0 / fps), VALUE, 0.0)),
+        (11.0, Bit::Words(F::Big, format!("{:.1}", 1000.0 / shown), VALUE, 0.0)),
         (3.0, Bit::Words(F::Unit, "ms".to_owned(), MUTED, 0.3 * u)),
     ];
     if p.per > 1 {
-        bits.push((11.0, Bit::Bar));
-        bits.push((11.0, Bit::Words(F::Unit, "FG".to_owned(), MUTED, 0.8 * u)));
-        bits.push((5.0, Bit::Words(F::Big, format!("{:.1}", fps * f64::from(p.per)), TEXT, 0.0)));
+        bits.push((11.0, Bit::Badge(format!("FG {}X", p.per))));
+        bits.push((8.0, Bit::Words(F::Value, format!("{rendered:.1}"), DIM, 0.0)));
+        bits.push((3.0, Bit::Words(F::Unit, "FPS".to_owned(), MUTED, 0.8 * u)));
+        bits.push((7.0, Bit::Words(F::Value, format!("{:.1}", 1000.0 / rendered), DIM, 0.0)));
+        bits.push((3.0, Bit::Words(F::Unit, "ms".to_owned(), MUTED, 0.3 * u)));
     }
     if p.graph {
         bits.push((11.0, Bit::Bar));
@@ -1218,6 +1281,7 @@ fn pill_frame(p: &PillShown, ty: &mut Type, u: f32, base: &mut Option<(usize, Ca
             Bit::Dot(_) => 7.0 * u,
             Bit::Bar => u.max(1.0),
             Bit::Words(f, s, _, track) => ty.measure(*f, s, *track),
+            Bit::Badge(s) => ty.measure(F::Unit, s, 0.6 * u) + 12.0 * u,
             Bit::Graph(_) => GRAPH_W * u,
         })
         .collect();
@@ -1247,6 +1311,11 @@ fn pill_frame(p: &PillShown, ty: &mut Type, u: f32, base: &mut Option<(usize, Ca
             Bit::Bar => cv.fill([x.round(), (mid - 7.0 * u).round(), x.round() + u.max(1.0).round(), (mid + 7.0 * u).round()], 0.0, BAR),
             Bit::Words(f, s, c, track) => {
                 text(&mut cv, ty, *f, x, base, s, *c, *track);
+            }
+            Bit::Badge(s) => {
+                let h = 17.0 * u;
+                cv.fill([x, mid - h / 2.0, x + width, mid + h / 2.0], h / 2.0, ACCENT);
+                text(&mut cv, ty, F::Unit, x + 6.0 * u, (mid + ty.cap(F::Unit) / 2.0).round(), s, TEXT, 0.6 * u);
             }
             Bit::Graph(c) => graph(&mut cv, [x, mid - GRAPH_H * u / 2.0, x + width, mid + GRAPH_H * u / 2.0], &p.bins, *c, u),
         }
@@ -1653,6 +1722,11 @@ pub(super) struct Look {
     pill_key: Option<PillKey>,
     pill_made: Option<Instant>,
     pill_base: Option<(usize, Canvas)>,
+    /// Where the menu was drawn last (the mouse is matched against it), where the wheel scrolled
+    /// its list to, and the line the mouse was last over.
+    layout: Option<Layout>,
+    first: Option<usize>,
+    hovered: Option<usize>,
 }
 
 // SAFETY: free-threaded resources, mapped memory and GDI objects only used under the
@@ -1679,6 +1753,71 @@ impl Look {
         (self.was_open && !self.calm)
             || self.closed.is_some_and(|(at, _)| since(at, now) < CLOSE_S)
             || (!rate && (self.pill_in.is_some() || self.pill_out.is_some_and(|at| since(at, now) < PILL_OUT_S)))
+    }
+
+    /// Where the mouse is (parts of the window's client area) over the menu as last drawn.
+    pub(super) fn hit(&self, x: f32, y: f32) -> Hit {
+        let Some(l) = &self.layout else { return Hit::Away };
+        let u = l.u;
+        let (x, y) = (x * l.size.0 - l.origin.0, y * l.size.1 - l.origin.1);
+        let o = (MARGIN * u).round();
+        if x < o || y < o || x > o + PANEL_W * u || y > o + PANEL_H * u {
+            return Hit::Away;
+        }
+        let (left, right) = (o + PAD * u, o + (PANEL_W - PAD) * u);
+        let (top, slot) = ((o + LIST_TOP * u).round(), SLOT * u);
+        if x < left || x > right || y < top || y >= top + SLOTS as f32 * slot {
+            return Hit::Panel;
+        }
+        let line = (l.scroll + (y - top) / slot).floor();
+        if line < 0.0 || line as usize >= l.lines {
+            return Hit::Panel;
+        }
+        let line = line as usize;
+        let reach = 8.0 * u;
+        match l.values.iter().find(|v| v.0 == line) {
+            Some(&(_, x0, x1, switch)) if x >= x0 - reach && x <= x1 + reach => {
+                if switch {
+                    Hit::Switch(line)
+                } else {
+                    Hit::Value(line, if x < (x0 + x1) / 2.0 { -1 } else { 1 })
+                }
+            }
+            _ => Hit::Line(line),
+        }
+    }
+
+    /// The mouse is over `line`: whether that is another line than it was over before.
+    pub(super) fn hovered(&mut self, line: usize) -> bool {
+        self.hovered.replace(line) != Some(line)
+    }
+
+    /// The wheel turned `delta` (120 a notch, positive away from the player) over the list of
+    /// `view`: three lines a notch. Whether the list moved.
+    pub(super) fn wheel(&mut self, delta: i32, view: &View) -> bool {
+        let most = view.lines.len().saturating_sub(SLOTS);
+        let now = view.window().start;
+        let lines = -(delta as f32 / 120.0 * 3.0).round() as isize;
+        let next = (now as isize + lines).clamp(0, most as isize) as usize;
+        self.first = Some(next);
+        next != now
+    }
+
+    /// Where the wheel scrolled the list, if it did since the keys last moved in it.
+    pub(super) fn first(&self) -> Option<usize> {
+        self.first
+    }
+
+    /// The keys moved in the list: it follows the line picked again (and the mouse picks the
+    /// line it is over again when it next moves).
+    pub(super) fn follow(&mut self) {
+        self.first = None;
+        self.hovered = None;
+    }
+
+    /// The mouse is off the lines.
+    pub(super) fn off_lines(&mut self) {
+        self.hovered = None;
     }
 
     /// The setting `label`'s value changed from `old`, `step` (+1 / -1) through its values: it
@@ -1728,6 +1867,9 @@ impl Look {
             self.menu = None;
             self.pill_in = None;
             self.pill_out = None;
+            self.layout = None;
+            self.first = None;
+            self.hovered = None;
         }
         let opening = if calm { 1.0 } else { self.opened.map_or(1.0, |at| ease_out(since(at, now) / OPEN_S)) };
         if !frame.open && self.was_open {
@@ -1742,13 +1884,25 @@ impl Look {
         if frame.open || closing.is_some() {
             if frame.open {
                 let moving = self.menu.as_ref().is_some_and(|m| m.moving(now));
-                if frame.changed || moving || !self.menu_held || self.menu.is_none() {
-                    let view = (frame.view)();
+                // Another size of the buffer: where the picture lies (for the mouse) is made again.
+                let resized = self.layout.as_ref().is_some_and(|l| l.size != (width as f32, height as f32));
+                if frame.changed || moving || resized || !self.menu_held || self.menu.is_none() {
+                    let mut view = (frame.view)();
+                    view.first = self.first;
                     let m = self.menu.get_or_insert_with(|| MenuMotion::new(&view, now, calm));
                     m.aim(&view, now, calm);
-                    let picture = menu_frame(&view, ty, u, &mut self.base, m, now);
+                    let (picture, values) = menu_frame(&view, ty, u, &mut self.base, m, now);
                     // No buffer free (the card behind): the next frame makes it again.
                     self.menu_held = gpu.menu.write(host, &picture, gpu.done);
+                    let (w, h) = (picture.width as f32, picture.height as f32);
+                    self.layout = Some(Layout {
+                        origin: (((width as f32 - w) / 2.0).trunc(), ((height as f32 - h) / 2.0).trunc()),
+                        size: (width as f32, height as f32),
+                        u,
+                        scroll: m.scroll.now(now),
+                        lines: view.lines.len(),
+                        values,
+                    });
                 }
             }
             let (fade, dy) = match closing {
@@ -1856,6 +2010,8 @@ mod tests {
             note: "SAVED".into(),
             status: true,
             link: "EXAMPLE.COM",
+            targets: vec![None, Some(0), Some(1), Some(2)],
+            first: None,
         };
         let cases = [
             (DXGI_FORMAT_R8G8B8A8_UNORM, (1000u32, 200u32), false),
@@ -2033,6 +2189,8 @@ mod tests {
             note: view.note.clone(),
             status: view.status,
             link: view.link,
+            targets: view.targets.clone(),
+            first: view.first,
         }
     }
 
@@ -2054,7 +2212,7 @@ mod tests {
                 _ => Line::Action { text: "AN ACTION" },
             })
             .collect();
-        let view = View { place: "SETTINGS", keys: &[], lines, picked: 13, about: ["", "", ""], note: "SAVED".into(), status: true, link: "" };
+        let view = View { place: "SETTINGS", keys: &[], lines, picked: 13, about: ["", "", ""], note: "SAVED".into(), status: true, link: "", targets: vec![Some(0); 30], first: None };
         let start = Instant::now();
         let at = |s: f32| start + Duration::from_secs_f32(s);
         let write = |name: &str, p: &Canvas| {
@@ -2070,17 +2228,17 @@ mod tests {
         };
         // Coming in: the lines one after another.
         let m = MenuMotion::new(&view, start, false);
-        write("motion-enter.png", &menu_frame(&view, &mut ty, u, &mut None, &m, at(0.15)));
+        write("motion-enter.png", &menu_frame(&view, &mut ty, u, &mut None, &m, at(0.15)).0);
         // The highlight gliding down two lines, the list scrolling with it, a value and a switch
         // changing.
         let mut m = MenuMotion::new(&view, start, false);
         let mut next = View { picked: 15, ..view_copy(&view) };
         m.aim(&next, at(20.0), false);
         m.moved = Some(Moved { label: "ANOTHER", old: "QUALITY".into(), dir: 1.0, at: at(20.0) });
-        write("motion-glide.png", &menu_frame(&next, &mut ty, u, &mut None, &m, at(20.0 + GLIDE_S * 0.4)));
+        write("motion-glide.png", &menu_frame(&next, &mut ty, u, &mut None, &m, at(20.0 + GLIDE_S * 0.4)).0);
         m.moved = Some(Moved { label: "A SWITCH", old: "OFF".into(), dir: 1.0, at: at(20.0) });
         next.picked = 14;
-        write("motion-switch.png", &menu_frame(&next, &mut ty, u, &mut None, &m, at(20.0 + VALUE_S * 0.5)));
+        write("motion-switch.png", &menu_frame(&next, &mut ty, u, &mut None, &m, at(20.0 + VALUE_S * 0.5)).0);
         // The pill with frame times: a stutter in them.
         let bins: Vec<f32> = (0..BINS).map(|i| if i == 17 { 61.0 } else { 24.0 + (i % 5) as f32 * 1.7 }).collect();
         for (name, fps) in [("pill-fast.png", 75.0), ("pill-fair.png", 33.0), ("pill-slow.png", 19.5)] {
@@ -2090,6 +2248,7 @@ mod tests {
         // What making the pill again costs (its numbers easing, a span of the graph filled), and
         // a frame of the menu while something in it moves, at 1080 lines.
         let shown = PillShown { fps: 43.1, per: 2, bins: bins.clone(), graph: true };
+        write("pill-fg.png", &pill_frame(&shown, &mut ty, u, &mut None));
         let mut kept = None;
         let _ = pill_frame(&shown, &mut ty, u, &mut kept);
         let began = Instant::now();
@@ -2104,6 +2263,77 @@ mod tests {
             std::hint::black_box(menu_frame(&next, &mut ty, u, &mut base, &m, at(20.0 + 0.002 * i as f32)));
         }
         eprintln!("a moving menu frame: {:.2} ms", began.elapsed().as_secs_f64() * 1e3 / 50.0);
+    }
+
+    /// The mouse finds a setting's name, the halves of its value, a switch, the header and what
+    /// is off the panel, where they were drawn; the wheel scrolls three lines a notch, not past
+    /// the ends.
+    #[test]
+    fn the_mouse_finds_what_was_drawn_and_the_wheel_scrolls() {
+        let Some(mut ty) = Type::new(1.0) else {
+            eprintln!("no Segoe UI: not drawn");
+            return;
+        };
+        let view = View {
+            place: "SETTINGS",
+            keys: &[],
+            lines: vec![
+                Line::Heading("GROUP"),
+                Line::Setting { label: "A SETTING", value: "QUALITY".into(), changed: false, live: false, switch: None },
+                Line::Setting { label: "A SWITCH", value: "ON".into(), changed: false, live: true, switch: Some(true) },
+                Line::Action { text: "CLOSE" },
+            ],
+            picked: 1,
+            about: ["", "", ""],
+            note: String::new(),
+            status: false,
+            link: "",
+            targets: vec![None, Some(0), Some(1), Some(2)],
+            first: None,
+        };
+        let now = Instant::now();
+        let (picture, values) = menu_frame(&view, &mut ty, 1.0, &mut None, &MenuMotion::new(&view, now, true), now);
+        let origin = (((1920 - picture.width) / 2) as f32, ((1080 - picture.height) / 2) as f32);
+        let look = Look {
+            layout: Some(Layout { origin, size: (1920.0, 1080.0), u: 1.0, scroll: 0.0, lines: 4, values: values.clone() }),
+            ..Look::default()
+        };
+        // A place in the picture, as parts of the window.
+        let hit = |x: f32, y: f32| look.hit((x + origin.0) / 1920.0, (y + origin.1) / 1080.0);
+        let o = MARGIN;
+        let mid = |line: usize| o + LIST_TOP + (line as f32 + 0.5) * SLOT;
+        assert_eq!(hit(o + PAD + INSET + 10.0, mid(1)), Hit::Line(1));
+        assert_eq!(hit(o + PAD + INSET + 10.0, mid(3)), Hit::Line(3));
+        let &(_, x0, x1, switch) = values.iter().find(|v| v.0 == 1).expect("its value");
+        assert!(!switch && x0 < x1);
+        assert_eq!(hit(x0 + 3.0, mid(1)), Hit::Value(1, -1));
+        assert_eq!(hit(x1 - 3.0, mid(1)), Hit::Value(1, 1));
+        let &(_, x0, x1, switch) = values.iter().find(|v| v.0 == 2).expect("its switch");
+        assert!(switch);
+        assert_eq!(hit((x0 + x1) / 2.0, mid(2)), Hit::Switch(2));
+        assert_eq!(hit(o + 100.0, o + 30.0), Hit::Panel);
+        assert_eq!(hit(o - 10.0, mid(1)), Hit::Away);
+        assert_eq!(Look::default().hit(0.5, 0.5), Hit::Away);
+        // The wheel: down a notch is three lines on, up past the top stops there.
+        let mut long = view_copy(&view);
+        long.lines = (0..40).map(|_| Line::Action { text: "X" }).collect();
+        long.targets = (0..40).map(Some).collect();
+        long.picked = 0;
+        let mut look = Look::default();
+        assert!(look.wheel(-120, &long));
+        assert_eq!(look.first(), Some(3));
+        long.first = look.first();
+        assert!(look.wheel(240, &long));
+        assert_eq!(look.first(), Some(0));
+        // Down past the bottom stops at the last whole list.
+        long.first = Some(19);
+        assert!(look.wheel(-360, &long));
+        assert_eq!(look.first(), Some(20));
+        long.first = look.first();
+        assert!(!look.wheel(-120, &long));
+        assert_eq!(look.first(), Some(20));
+        look.follow();
+        assert_eq!(look.first(), None);
     }
 
     /// Time eases every motion: none jumps, each has ended once its time is out.

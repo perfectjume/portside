@@ -1,10 +1,12 @@
-//! The game's own logo as its window's icon (title bar, taskbar, Alt+Tab): read at run time
+//! The game's own logo as its window's icon (title bar, taskbar, Alt+Tab), made at run time
 //! from the game's content folder (`VICTORY_GAME_DIR`, else the title's package folder, its
-//! `G:`: `xbs_logo_44.png`, `xbs_logo_150.png`, `xbs_logo_480.png`), decoded here and made into
-//! a big and a small icon. Nothing of the game's is copied anywhere; without those files the
-//! window keeps the icon it has.
+//! `G:`). From `xbs_splash.png`, the Grand Theft Auto VI logo in the middle of the artwork: an
+//! icon of 48 pixels and more shows a square around the whole logo, a smaller one a square
+//! tight on the logo, sharpened. Without the splash, from `xbs_logo_44.png`, `xbs_logo_150.png`
+//! or `xbs_logo_480.png` (the store's square); without those, the window keeps the icon it has.
+//! Nothing of the game's is copied anywhere.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::HWND;
@@ -17,13 +19,40 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HICON};
 /// The logo's files, smallest first.
 const LOGOS: [(u32, &str); 3] = [(44, "xbs_logo_44.png"), (150, "xbs_logo_150.png"), (480, "xbs_logo_480.png")];
 
+/// The artwork with the logo in its middle, and its size.
+const SPLASH: &str = "xbs_splash.png";
+const SPLASH_SIZE: (f32, f32) = (1920.0, 1080.0);
+/// The logo in it: the box around its dark outline (the V from its top left corner to its
+/// point, the I to its bottom right corner), measured.
+const LOGO: [f32; 4] = [583.0, 336.0, 1242.0, 846.0];
+/// The squares cut from it (left, top, right, bottom, in its pixels). Whole: 760 square about the
+/// logo's middle, the whole logo with some of the artwork around it. Tight: 500 square on the
+/// "VI" from the top of the logo's outline to the I's bottom, its right side the I's: the I,
+/// the V's right arm and the words, which still read at 16 to 32 pixels (the V's left arm, cut
+/// off, does not).
+const WHOLE: [f32; 4] = {
+    let (x, y, half) = ((LOGO[0] + LOGO[2]) / 2.0, (LOGO[1] + LOGO[3]) / 2.0, 380.0);
+    [x - half, y - half, x + half, y + half]
+};
+const TIGHT: [f32; 4] = [LOGO[2] - 500.0, LOGO[1], LOGO[2], LOGO[1] + 500.0];
+/// Icons this big and more show the whole square; smaller ones the tight one, sharpened by
+/// this much.
+const WHOLE_FROM: u32 = 48;
+const SHARPEN: f32 = 0.6;
+
 /// The corners of the icon are rounded by this much of its side (0: square, as the file).
 const CORNER: f32 = 0.16;
+
+/// `area` (the splash's pixels at its usual size) in a splash of `width` x `height`.
+fn scaled(area: [f32; 4], (width, height): (u32, u32)) -> [f32; 4] {
+    let (kx, ky) = (width as f32 / SPLASH_SIZE.0, height as f32 / SPLASH_SIZE.1);
+    [area[0] * kx, area[1] * ky, area[2] * kx, area[3] * ky]
+}
 
 /// Gives `hwnd` (a top-level window of the title, on its own thread) the game's logo as its
 /// big and small icon, and its class's; false when the logo cannot be read.
 pub(super) fn set(hwnd: HWND) -> bool {
-    let Some((big, small)) = icons() else { return false };
+    let Some((big, small)) = ready() else { return false };
     // SAFETY: a window of this thread and two icons that live as long as the process. The
     // default procedure is called straight, so the title's procedure cannot drop the change;
     // the class's icons are what the shell falls back on.
@@ -39,24 +68,46 @@ pub(super) fn set(hwnd: HWND) -> bool {
 /// The icon `WM_GETICON` asks for (`kind`: `ICON_BIG`, `ICON_SMALL` or `ICON_SMALL2`), if the
 /// logo was made into icons: answered here, whatever the title's procedure would answer.
 pub(super) fn asked(kind: usize) -> Option<HICON> {
-    let (big, small) = icons()?;
+    let (big, small) = ready()?;
     Some(if kind == wm::ICON_BIG as usize { big } else { small })
+}
+
+/// The icons, once made (big, small).
+static MADE: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+
+/// Makes the icons (once, on whatever thread asks first; the others wait): whether there are.
+pub(super) fn made() -> bool {
+    icons().is_some()
+}
+
+/// The icons if they are made, without making them.
+fn ready() -> Option<(HICON, HICON)> {
+    let &(big, small) = MADE.get()?.as_ref()?;
+    Some((big as HICON, small as HICON))
 }
 
 /// The two icons, made once (`None`: no logo).
 fn icons() -> Option<(HICON, HICON)> {
-    static MADE: OnceLock<Option<(usize, usize)>> = OnceLock::new();
     let &(big, small) = MADE
         .get_or_init(|| {
-            let set = std::env::var_os("VICTORY_GAME_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
-            let mut dirs = set.into_iter().chain(crate::modules::files::mounted('G'));
-            // SAFETY: plain metric queries.
+            let set = std::env::var_os("VICTORY_GAME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+            let dirs: Vec<PathBuf> = set.into_iter().chain(crate::modules::files::mounted('G')).collect();
+            // SAFETY: plain metric queries (the sizes for this process's DPI).
             let (big, small) = unsafe { (wm::GetSystemMetrics(wm::SM_CXICON), wm::GetSystemMetrics(wm::SM_CXSMICON)) };
             let side = |px: i32| px.clamp(16, 256) as u32;
-            let made = dirs.find_map(|dir| {
-                let made = (icon(&dir, side(big))?, icon(&dir, side(small))?);
-                tracing::info!(dir = %dir.display(), big, small, "window icon: the game's logo");
+            let sides = (side(big), side(small));
+            let splashed = dirs.iter().find_map(|dir| {
+                let splash = png::decode(&std::fs::read(dir.join(SPLASH)).ok()?)?;
+                let made = (make_icon(&from_splash(&splash, sides.0), sides.0)?, make_icon(&from_splash(&splash, sides.1), sides.1)?);
+                tracing::info!(dir = %dir.display(), big, small, "window icon: the game's logo, from its splash");
                 Some(made)
+            });
+            let made = splashed.or_else(|| {
+                dirs.iter().find_map(|dir| {
+                    let made = (icon(dir, sides.0)?, icon(dir, sides.1)?);
+                    tracing::info!(dir = %dir.display(), big, small, "window icon: the game's logo, from its store square");
+                    Some(made)
+                })
             });
             if made.is_none() {
                 tracing::info!("window icon: no logo of the game's found; the icon stays");
@@ -67,18 +118,63 @@ fn icons() -> Option<(HICON, HICON)> {
     Some((big as HICON, small as HICON))
 }
 
+/// An icon's pixels `side` square from the splash: the whole logo from [`WHOLE_FROM`] pixels on,
+/// else the logo tight, sharpened.
+fn from_splash(splash: &png::Image, side: u32) -> Vec<u8> {
+    let size = (splash.width, splash.height);
+    if side >= WHOLE_FROM {
+        shrink(splash, scaled(WHOLE, size), side)
+    } else {
+        let mut pixels = shrink(splash, scaled(TIGHT, size), side);
+        sharpen(&mut pixels, side, SHARPEN);
+        pixels
+    }
+}
+
 /// An icon `side` pixels square from the smallest logo at least that big (else the biggest).
 fn icon(dir: &Path, side: u32) -> Option<HICON> {
     let order = LOGOS.iter().filter(|(px, _)| *px >= side).chain(LOGOS.iter().rev().filter(|(px, _)| *px < side));
     let logo = order.filter_map(|(_, name)| std::fs::read(dir.join(name)).ok()).find_map(|bytes| png::decode(&bytes))?;
-    let pixels = shrink(&logo, side);
+    let whole = [0.0, 0.0, logo.width as f32, logo.height as f32];
+    let pixels = shrink(&logo, whole, side);
     make_icon(&pixels, side)
 }
 
-/// `image` scaled to `side` x `side` (box filter; a logo not square is fitted in the middle),
-/// with rounded corners: straight-alpha BGRA, top row first.
-fn shrink(image: &png::Image, side: u32) -> Vec<u8> {
-    let (w, h) = (image.width as f32, image.height as f32);
+/// Sharpens `pixels` (BGRA, `side` square): each colour pushed `amount` away from the average
+/// of it and its neighbours (an unsharp mask of one pixel).
+fn sharpen(pixels: &mut [u8], side: u32, amount: f32) {
+    let n = side as usize;
+    let source = pixels.to_vec();
+    let at = |x: usize, y: usize, c: usize| f32::from(source[(y * n + x) * 4 + c]);
+    for y in 0..n {
+        for x in 0..n {
+            if source[(y * n + x) * 4 + 3] == 0 {
+                continue;
+            }
+            for c in 0..3 {
+                // A 3x3 blur, weighted 1 2 1 each way, the edges repeated.
+                let mut blur = 0.0;
+                for (dy, wy) in [(-1isize, 1.0f32), (0, 2.0), (1, 1.0)] {
+                    for (dx, wx) in [(-1isize, 1.0f32), (0, 2.0), (1, 1.0)] {
+                        let sx = (x as isize + dx).clamp(0, n as isize - 1) as usize;
+                        let sy = (y as isize + dy).clamp(0, n as isize - 1) as usize;
+                        blur += at(sx, sy, c) * wx * wy;
+                    }
+                }
+                let v = at(x, y, c);
+                pixels[(y * n + x) * 4 + c] = (v + amount * (v - blur / 16.0)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// `area` (left, top, right, bottom, in `image`'s pixels) of `image` scaled to `side` x `side`
+/// (box filter; an area not square is fitted in the middle), with rounded corners:
+/// straight-alpha BGRA, top row first.
+fn shrink(image: &png::Image, [ax0, ay0, ax1, ay1]: [f32; 4], side: u32) -> Vec<u8> {
+    let (ax0, ay0) = (ax0.max(0.0), ay0.max(0.0));
+    let (ax1, ay1) = (ax1.min(image.width as f32), ay1.min(image.height as f32));
+    let (w, h) = ((ax1 - ax0).max(1.0), (ay1 - ay0).max(1.0));
     let fit = (side as f32 / w).min(side as f32 / h);
     let (dw, dh) = (w * fit, h * fit);
     let (ox, oy) = ((side as f32 - dw) / 2.0, (side as f32 - dh) / 2.0);
@@ -87,10 +183,10 @@ fn shrink(image: &png::Image, side: u32) -> Vec<u8> {
     for y in 0..side {
         for x in 0..side {
             // The source pixels under this one.
-            let sx0 = ((x as f32 - ox) / fit).max(0.0);
-            let sy0 = ((y as f32 - oy) / fit).max(0.0);
-            let sx1 = ((x as f32 + 1.0 - ox) / fit).min(w);
-            let sy1 = ((y as f32 + 1.0 - oy) / fit).min(h);
+            let sx0 = ((x as f32 - ox) / fit).max(0.0) + ax0;
+            let sy0 = ((y as f32 - oy) / fit).max(0.0) + ay0;
+            let sx1 = ((x as f32 + 1.0 - ox) / fit).min(w) + ax0;
+            let sy1 = ((y as f32 + 1.0 - oy) / fit).min(h) + ay0;
             if sx1 <= sx0 || sy1 <= sy0 {
                 continue;
             }
@@ -399,20 +495,94 @@ mod tests {
         for side in [16, 32, 48, 64] {
             assert!(icon(&dir, side).is_some(), "{side}");
         }
+        // The splash: what decoding it costs, the icons from it, and (`VICTORY_ICON_PREVIEW`, a
+        // folder) pictures of them, ten times their size, for a person to look at.
+        let began = std::time::Instant::now();
+        let splash = png::decode(&std::fs::read(dir.join(SPLASH)).unwrap()).expect(SPLASH);
+        eprintln!("{SPLASH}: {}x{}, decoded in {:.0} ms", splash.width, splash.height, began.elapsed().as_secs_f64() * 1e3);
+        for side in [16, 20, 24, 32, 40, 48, 64] {
+            let pixels = from_splash(&splash, side);
+            assert!(make_icon(&pixels, side).is_some(), "{side}");
+            if let Some(out) = std::env::var_os("VICTORY_ICON_PREVIEW").map(std::path::PathBuf::from) {
+                std::fs::create_dir_all(&out).unwrap();
+                let k = 10;
+                let n = side as usize * k;
+                let mut rgb = Vec::with_capacity(n * n * 3);
+                for y in 0..n {
+                    for x in 0..n {
+                        let p = &pixels[((y / k) * side as usize + x / k) * 4..][..4];
+                        let a = u32::from(p[3]);
+                        // Over a mid grey, as on a taskbar.
+                        let over = |c: u8| ((u32::from(c) * a + 96 * (255 - a)) / 255) as u8;
+                        rgb.extend([over(p[2]), over(p[1]), over(p[0])]);
+                    }
+                }
+                write_png(&out.join(format!("icon-{side}.png")), n, n, &rgb);
+            }
+        }
+    }
+
+    fn write_png(path: &std::path::Path, width: usize, height: usize, rgb: &[u8]) {
+        let mut raw = Vec::with_capacity((width * 3 + 1) * height);
+        for row in rgb.chunks(width * 3) {
+            raw.push(0);
+            raw.extend_from_slice(row);
+        }
+        let mut packed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+        let (packed, _) = zlib_rs::compress_slice(&mut packed, &raw, zlib_rs::DeflateConfig::new(6));
+        let crc = |data: &[u8]| {
+            let mut c = !0u32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        };
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8], body: &[u8]| {
+            out.extend((body.len() as u32).to_be_bytes());
+            let mut k = kind.to_vec();
+            k.extend_from_slice(body);
+            out.extend(&k);
+            out.extend(crc(&k).to_be_bytes());
+        };
+        let mut head = (width as u32).to_be_bytes().to_vec();
+        head.extend((height as u32).to_be_bytes());
+        head.extend([8, 2, 0, 0, 0]);
+        chunk(b"IHDR", &head);
+        chunk(b"IDAT", packed);
+        chunk(b"IEND", &[]);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn the_squares_are_square_and_on_the_logo() {
+        let centre = |a: [f32; 4]| ((a[0] + a[2]) / 2.0, (a[1] + a[3]) / 2.0);
+        assert_eq!(centre(WHOLE), centre(LOGO));
+        assert_eq!((WHOLE, TIGHT), ([532.5, 211.0, 1292.5, 971.0], [742.0, 336.0, 1242.0, 836.0]));
+        const { assert!(WHOLE[0] < LOGO[0] && WHOLE[1] < LOGO[1] && WHOLE[2] > LOGO[2] && WHOLE[3] > LOGO[3]) };
+        for a in [WHOLE, TIGHT] {
+            assert_eq!(a[2] - a[0], a[3] - a[1], "{a:?}");
+        }
+        assert_eq!((TIGHT[1], TIGHT[2]), (LOGO[1], LOGO[2]));
+        // A splash of another size: the same part of it.
+        assert_eq!(scaled(TIGHT, (960, 540)), [371.0, 168.0, 621.0, 418.0]);
     }
 
     #[test]
     fn a_logo_shrinks_to_an_icon_with_round_corners() {
         // A 44-pixel red logo: 32-pixel icon, red, opaque in the middle, clear in the corners.
         let image = png::Image { width: 44, height: 44, rgba: [200, 10, 20, 255].repeat(44 * 44) };
-        let icon = shrink(&image, 32);
+        let icon = shrink(&image, [0.0, 0.0, 44.0, 44.0], 32);
         let at = |x: usize, y: usize| &icon[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
         assert_eq!(at(16, 16), &[20, 10, 200, 255]);
         assert_eq!((at(0, 16)[3], at(16, 0)[3], at(31, 16)[3]), (255, 255, 255));
         assert_eq!((at(0, 0)[3], at(31, 0)[3], at(0, 31)[3], at(31, 31)[3]), (0, 0, 0, 0));
         // A logo not square is fitted in the middle: clear above and below it.
         let wide = png::Image { width: 44, height: 22, rgba: [0, 0, 255, 255].repeat(44 * 22) };
-        let icon = shrink(&wide, 32);
+        let icon = shrink(&wide, [0.0, 0.0, 44.0, 22.0], 32);
         assert_eq!(icon[(4 * 32 + 16) * 4 + 3], 0);
         assert_eq!(&icon[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4], &[255, 0, 0, 255]);
     }

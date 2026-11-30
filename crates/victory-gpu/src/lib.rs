@@ -64,6 +64,7 @@ pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;
+pub mod pointer;
 #[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]

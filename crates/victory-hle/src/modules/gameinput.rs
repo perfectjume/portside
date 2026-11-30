@@ -1573,11 +1573,17 @@ mod host {
                     RIM_TYPEMOUSE => {
                         // SAFETY: `dwType == RIM_TYPEMOUSE` selects the `mouse` union variant.
                         let mouse = unsafe { raw.data.mouse };
+                        // The F1 menu's clicks and wheel (it reads the cursor itself).
+                        // SAFETY: the button fields of the mouse's report.
+                        let (flags, data) = unsafe { (mouse.Anonymous.Anonymous.usButtonFlags, mouse.Anonymous.Anonymous.usButtonData) };
+                        if flags != 0 {
+                            crate::modules::lifecycle::menu_raw_mouse(u32::from(flags), data as i16);
+                        }
                         if let Some((dx, dy)) =
                             decode_raw_mouse(mouse.usFlags, mouse.lLastX, mouse.lLastY)
                             && raw_mouse::is_active()
                             && super::mnk::enabled()
-                            && !victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
+                            && !crate::modules::lifecycle::mouse_quiet()
                         {
                             raw_mouse::push_delta(dx, dy);
                             RAW_DIRTY.store(true, Ordering::Release);
@@ -1654,6 +1660,7 @@ mod host {
             };
             RAW_INPUT_ACTIVE.store(active, Ordering::Release);
             raw_mouse::set_raw_input_ready(mouse_ready);
+            victory_gpu::pointer::set_raw_buttons(mouse_ready);
             if mouse_ready {
                 tracing::info!("raw input mouse + keyboard registered");
             } else if active {
@@ -1762,7 +1769,8 @@ mod host {
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            // The F1 menu has the mouse (open, or just closed): the game gets none of it.
+            let menu_open = crate::modules::lifecycle::mouse_quiet();
             let buttons = if menu_open {
                 0
             } else {
