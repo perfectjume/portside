@@ -38,7 +38,7 @@ const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
 }
 
 /// VOP1 `op vdst, src0` (`src0`: 0..105 = SGPR, 256..511 = VGPR).
-const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+pub(super) const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
     0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
 }
 
@@ -82,11 +82,11 @@ const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
     ]
 }
 
-const fn sgpr(n: u8) -> u16 {
+pub(super) const fn sgpr(n: u8) -> u16 {
     n as u16
 }
 
-const fn vgpr(n: u8) -> u16 {
+pub(super) const fn vgpr(n: u8) -> u16 {
     256 + n as u16
 }
 
@@ -99,7 +99,7 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
-fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+pub(super) fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -211,7 +211,7 @@ fn run_cases(
     run_cases_on(shader, cases, &[("hardware", false), ("warp", true)], check);
 }
 
-fn run_cases_on(
+pub(super) fn run_cases_on(
     shader: &HostShader,
     cases: &[[u32; 4]],
     devices: &[(&str, bool)],
@@ -2152,7 +2152,7 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
 }
 
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
-const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+pub(super) const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
     [
         0x38 << 26 | (op as u32) << 18 | 1 << 13,
         0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
@@ -2160,7 +2160,7 @@ const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
 }
 
 /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], byte_offset` (soffset = null).
-const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
+pub(super) const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
     [
         0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
         (125 << 25) | (byte_offset & 0x1F_FFFF),
@@ -2169,7 +2169,7 @@ const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
 
 /// Builds a compute shader whose descriptors live in a `RootType::Table` at
 /// `s4` (like `compute_graph_ops` and `ped_standard_head_cs`).
-fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
+pub(super) fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
     let mut words = Vec::new();
     words.push(s_mov_b32(5, 0x80)); // s5 = 0
     words.extend_from_slice(body);

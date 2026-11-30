@@ -93,6 +93,8 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+#[cfg(all(test, windows))]
+mod nan_scrub_tests;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -512,6 +514,79 @@ pub fn float_fast() -> FloatFast {
     })
 }
 
+/// The bits of [`nan_scrub`].
+pub mod scrub {
+    /// Pixel colour outputs (render-target exports).
+    pub const PS: u8 = 1;
+    /// Float stores to UAVs.
+    pub const UAV: u8 = 2;
+    /// Vertex and mesh outputs (attributes, positions).
+    pub const VS: u8 = 4;
+    pub const ALL: u8 = 7;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`nan_scrub`] override for tests on one thread.
+    pub(crate) static NAN_SCRUB_FOR_TESTS: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_NAN_SCRUB`: translated programs replace a float that is not a
+/// number or infinite (exponent bits all ones) where it leaves the program,
+/// so that one bad value is not written into a target or buffer that blur,
+/// temporal filters and lighting then spread. A comma list ([`scrub`]):
+/// - `ps`: pixel colour outputs (32-bit float render-target exports) -> +0.
+///   Depth and integer outputs are left alone.
+/// - `uav`: float stores to UAVs -> +0: typed buffer and texture stores
+///   (every channel; the translation declares those views float, so a 32-bit
+///   integer view written through one would lose its values with all
+///   exponent bits set, such as 0xFFFFFFFF; 16-bit stores to integer buffer
+///   views the host marks are left alone), and raw, structured and
+///   title-memory stores of a dword a float instruction wrote (unguarded).
+/// - `vs`: vertex and mesh program outputs: float attributes (and clip or
+///   cull distances) -> +0; a position with a channel that is not finite ->
+///   (0, 0, -1, 0): every point of a primitive with such a corner then
+///   projects onto the segment between its other corners (no area; with
+///   w = 0 the corner adds nothing to x/w and y/w), and the corner itself is
+///   clipped (z < 0, w = 0), so the primitive lights no pixel. (A vertex
+///   program cannot drop its triangle; this is what it can do alone.)
+/// - `all` or `1`: all three. Unset, empty, `0`, `off` or `none`: none (the
+///   default). Unknown words are ignored.
+///
+/// The test is on the bits (an AND and an integer compare, then a select:
+/// three operations a value, four for a position channel), which no
+/// fast-math assumption of a host compiler can fold away.
+///
+/// Part of the translation: the shader cache keys on it.
+pub fn nan_scrub() -> u8 {
+    #[cfg(test)]
+    if let Some(bits) = NAN_SCRUB_FOR_TESTS.with(std::cell::Cell::get) {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| parse_nan_scrub(std::env::var("VICTORY_NAN_SCRUB").ok().as_deref()))
+}
+
+/// `VICTORY_NAN_SCRUB`'s bits. Pure, for testing.
+fn parse_nan_scrub(value: Option<&str>) -> u8 {
+    let Some(value) = value else {
+        return 0;
+    };
+    value
+        .split([',', '+', ' ', ';'])
+        .map(|w| w.trim().to_ascii_lowercase())
+        .fold(0, |bits, w| {
+            bits | match w.as_str() {
+                "ps" | "pixel" => scrub::PS,
+                "uav" | "uavs" => scrub::UAV,
+                "vs" | "ms" | "vertex" | "mesh" => scrub::VS,
+                "all" | "1" | "on" => scrub::ALL,
+                _ => 0,
+            }
+        })
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -543,6 +618,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(u8::from(legacy_mul_ieee()));
     out.push(u8::from(warp_atomics()));
     out.push(float_fast() as u8);
+    out.push(nan_scrub());
     // Wave 9 cache salt (disjoint-half WAW LDS barrier elision, static ping-pong
     // exchange phase outside loops, multi-word v_readlane_b32 batching, entry-block
     // attributeAtVertex de-pinning, guard-aware LDS bounds proofs, native UBfe/IBfe,

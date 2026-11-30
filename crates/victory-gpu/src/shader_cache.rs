@@ -70,6 +70,7 @@ const CACHE_ENV_VARS: &[&str] = &[
     "VICTORY_LEGACY_MUL_IEEE",
     "VICTORY_WARP_ATOMICS",
     "VICTORY_FLOAT_FAST",
+    "VICTORY_NAN_SCRUB",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -114,6 +115,16 @@ fn build() -> [u8; 32] {
             );
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
+        }
+        // (`VICTORY_NAN_SCRUB` is keyed above with the others.)
+        let scrub = victory_shader::emit::nan_scrub();
+        if scrub != 0 {
+            tracing::info!(
+                ps = scrub & victory_shader::emit::scrub::PS != 0,
+                uav = scrub & victory_shader::emit::scrub::UAV != 0,
+                vs = scrub & victory_shader::emit::scrub::VS != 0,
+                "VICTORY_NAN_SCRUB: translated programs write +0 for floats that are no finite number"
+            );
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
@@ -510,6 +521,14 @@ mod tests {
         ] {
             assert!(CACHE_ENV_VARS.contains(&key), "missing shader cache key {key}");
         }
+    }
+
+    #[test]
+    fn cache_key_hashes_the_nan_scrub_switch() {
+        assert!(
+            CACHE_ENV_VARS.contains(&"VICTORY_NAN_SCRUB"),
+            "missing shader cache key VICTORY_NAN_SCRUB"
+        );
     }
 
     #[test]
