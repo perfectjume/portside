@@ -1791,6 +1791,16 @@ fn fold_producers_4(matrix: u64) -> u32 {
     (folded & 0xF) as u32
 }
 
+/// Whether the sanitized global barrier `(sb, sa, ab, aa)` has nothing left to
+/// wait for in `matrix` ([`HostList::uav_dirty_matrix`]): a pure-UAV one
+/// (`ab == UNORDERED_ACCESS`) whose every `(producer, consumer)` pair is clean.
+/// Barriers on other accesses (copies) are never left out.
+#[inline]
+fn global_left_out(matrix: u64, sb: u32, sa: u32, ab: u32, aa: u32) -> bool {
+    ab == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32
+        && matrix & (u64::from(uav_producers_4(sb)) * uav_lanes_needed(sa, aa)) == 0
+}
+
 /// Conservative consumer-lane selector (bit 0 of each needed 4-bit lane set)
 /// for deciding whether a pure-UAV global barrier `(sa, aa)` is already satisfied.
 #[inline]
@@ -2279,20 +2289,60 @@ const BATCH_RING: u32 = 4;
 /// Slices per indirect-clamp ring buffer (`BATCH_RING * BATCH_RING_SLICES == 8`).
 const BATCH_RING_SLICES: u32 = 2;
 
+/// Whether every clamp batch of a recording has a scratch buffer of its own
+/// (`VICTORY_CLAMP_FRESH=0`: [`BATCH_RING_SLICES`] batches share one, as
+/// before; on by default).
+///
+/// A buffer's second slice is written while the buffer is readable as
+/// indirect arguments for the batch on its first, so that batch's pass
+/// moved it back to unordered access first: a state change of its own
+/// before the clamp (half of a list's batches from the fifth on), a wait
+/// on the card even where the clamp's wait was left out. A buffer of its
+/// own is in the common state when its batch opens and is promoted by the
+/// clamp's dispatch, as a first slice is. The bytes are the same (one
+/// slice a batch, `crate::indirect::batch::dst_bytes`, its tail slack at
+/// the buffer's end as a second slice's is), in twice the buffers; the
+/// records clamped, their places in the slice and the budget they charge
+/// are untouched.
+pub(crate) fn batch_fresh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_FRESH").is_none_or(|v| v != "0"))
+}
+
+/// Slices per clamp scratch buffer in this process ([`batch_fresh`]).
+#[inline]
+fn batch_slices() -> u32 {
+    if batch_fresh() { 1 } else { BATCH_RING_SLICES }
+}
+
 /// Maps 0-based batch index `n` in a recording to `(buffer_index, slice_in_buffer)`.
+#[cfg(test)]
 #[inline]
 fn batch_ring_slot(n: u32) -> (usize, u32) {
-    let per_ring = BATCH_RING * BATCH_RING_SLICES;
+    batch_ring_slot_in(n, BATCH_RING_SLICES)
+}
+
+/// As [`batch_ring_slot`], with `slices` slices per buffer.
+#[inline]
+fn batch_ring_slot_in(n: u32, slices: u32) -> (usize, u32) {
+    let per_ring = BATCH_RING * slices;
     let group = (n / per_ring) as usize;
     let lane = (n % BATCH_RING) as usize;
-    let slice_idx = (n / BATCH_RING) % BATCH_RING_SLICES;
+    let slice_idx = (n / BATCH_RING) % slices;
     (group * (BATCH_RING as usize) + lane, slice_idx)
 }
 
 /// Number of distinct indirect-clamp ring buffers touched by `count` batches.
+#[cfg(test)]
 #[inline]
 fn batch_ring_used(count: u32) -> usize {
-    let per_ring = BATCH_RING * BATCH_RING_SLICES;
+    batch_ring_used_in(count, BATCH_RING_SLICES)
+}
+
+/// As [`batch_ring_used`], with `slices` slices per buffer.
+#[inline]
+fn batch_ring_used_in(count: u32, slices: u32) -> usize {
+    let per_ring = BATCH_RING * slices;
     let full_groups = count / per_ring;
     let rem = count % per_ring;
     (full_groups * BATCH_RING + rem.min(BATCH_RING)) as usize
@@ -12112,46 +12162,48 @@ impl HostList {
 
     /// Requests a stage-scoped Enhanced `D3D12_GLOBAL_BARRIER` (falling back to
     /// [`Self::request_uav_barrier`]`(None)` when Enhanced Barriers are disabled).
+    /// True if a barrier was recorded or queued (or one like it is pending),
+    /// false if it was left out: all it would wait for was waited for.
     pub(crate) fn request_enhanced_global(
         &self,
         sync_before: u32,
         sync_after: u32,
         access_before: u32,
         access_after: u32,
-    ) {
+    ) -> bool {
         if !self.enhanced_barriers_on() {
+            let waits = !barrier_batch_on() || self.uav_dirty();
             self.request_uav_barrier(None);
-            return;
+            return waits;
         }
         let (sb, sa, ab, aa) =
             sanitize_enhanced_pair_for(sync_before, sync_after, access_before, access_after, false, self.compute);
         if sb == D3D12_BARRIER_SYNC_NONE && sa == D3D12_BARRIER_SYNC_NONE {
-            return;
+            return false;
         }
         // Pure-UAV global barrier when every `(producer, consumer)` pair covered
         // by `(sb, sa, aa)` is already clean in `uav_dirty_matrix`.
-        if ab == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS {
-            let p4 = uav_producers_4(sb.0 as u32);
-            let lanes = uav_lanes_needed(sa.0 as u32, aa.0 as u32);
-            let check_mask = u64::from(p4) * lanes;
-            if (self.uav_dirty_matrix.load(Ordering::Relaxed) & check_mask) == 0 {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::bump(crate::copystat::C::UavBarriersSuppressed);
-                return;
-            }
+        let left_out = || {
+            global_left_out(
+                self.uav_dirty_matrix.load(Ordering::Relaxed),
+                sb.0 as u32,
+                sa.0 as u32,
+                ab.0 as u32,
+                aa.0 as u32,
+            )
+        };
+        if left_out() {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::bump(crate::copystat::C::UavBarriersSuppressed);
+            return false;
         }
         self.note_gpu_barrier();
         // Re-check after `note_gpu_barrier()` (`flush_indirect` may have flushed
         // or dirtied compute UAVs).
-        if ab == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS {
-            let p4 = uav_producers_4(sb.0 as u32);
-            let lanes = uav_lanes_needed(sa.0 as u32, aa.0 as u32);
-            let check_mask = u64::from(p4) * lanes;
-            if (self.uav_dirty_matrix.load(Ordering::Relaxed) & check_mask) == 0 {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::bump(crate::copystat::C::UavBarriersSuppressed);
-                return;
-            }
+        if left_out() {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::bump(crate::copystat::C::UavBarriersSuppressed);
+            return false;
         }
         let gb = D3D12_GLOBAL_BARRIER {
             SyncBefore: sb,
@@ -12179,7 +12231,7 @@ impl HostList {
                     aa.0 as u32,
                 );
             }
-            return;
+            return true;
         }
         let mut p = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
         if !p.enhanced_globals.contains(&gb) {
@@ -12195,6 +12247,7 @@ impl HostList {
                 self.flush_pending_locked(&mut p);
             }
         }
+        true
     }
 
     /// Returns `true` iff host texture copy `copy_key` (`Arc::as_ptr(&copy) as usize`)
@@ -13834,13 +13887,15 @@ impl HostList {
     /// `ExecuteIndirect` draws of batch `n - 1`), the batch's place in it,
     /// its usable capacity (leaving [`crate::indirect::batch::DST_TAIL_SLACK`]
     /// bytes at the tail for strided 1-arg execution bounds validation), and
-    /// the state the buffer is in.
+    /// the state the buffer is in. With [`batch_fresh`] every batch has a
+    /// buffer of its own, in `COMMON`.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, u32, D3D12_RESOURCE_STATES)> {
         let slice = crate::indirect::batch::dst_bytes();
+        let slices = batch_slices();
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, slice_idx) = batch_ring_slot(args.1);
+        let (buffer, slice_idx) = batch_ring_slot_in(args.1, slices);
         if buffer == args.0.len() {
-            let size = u64::from(BATCH_RING_SLICES) * u64::from(slice);
+            let size = u64::from(slices) * u64::from(slice);
             let made = host()?.uav_buffer(size)?;
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
@@ -13865,7 +13920,7 @@ impl HostList {
     /// back to the common state, where the next recording expects them.
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let used = batch_ring_used(std::mem::take(&mut args.1));
+        let used = batch_ring_used_in(std::mem::take(&mut args.1), batch_slices());
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
@@ -19157,6 +19212,55 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         let expected_used = [0, 1, 2, 3, 4, 4, 4, 4, 4, 5, 6, 7, 8, 8, 8, 8, 8, 9];
         for (count, &want) in expected_used.iter().enumerate() {
             assert_eq!(super::batch_ring_used(count as u32), want, "count={count}");
+        }
+    }
+
+    #[test]
+    fn fresh_batches_each_have_a_common_buffer_of_their_own() {
+        // `VICTORY_CLAMP_FRESH`: one slice a buffer, so every batch is on a
+        // buffer no batch before it in the recording used (in `COMMON`).
+        for n in 0..40u32 {
+            assert_eq!(super::batch_ring_slot_in(n, 1), (n as usize, 0), "batch {n}");
+            assert_eq!(super::batch_ring_used_in(n, 1), n as usize, "count {n}");
+        }
+        // Two slices a buffer is the ring of before.
+        for n in 0..40u32 {
+            assert_eq!(super::batch_ring_slot_in(n, 2), super::batch_ring_slot(n));
+            assert_eq!(super::batch_ring_used_in(n, 2), super::batch_ring_used(n));
+        }
+    }
+
+    #[test]
+    fn clamp_wait_without_copies_is_left_out_after_a_title_sync() {
+        use crate::indirect::{ClampPreSync, pre_sync_tuple};
+        let cs = super::D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+        let copy = super::D3D12_BARRIER_SYNC_COPY.0 as u32;
+        let left_out = |matrix: u64, pre: ClampPreSync, compute: bool| {
+            let (sb, sa, ab, aa) = pre_sync_tuple(pre);
+            let (sb, sa, ab, aa) = super::sanitize_enhanced_pair_for(sb, sa, ab, aa, false, compute);
+            super::global_left_out(matrix, sb.0 as u32, sa.0 as u32, ab.0 as u32, aa.0 as u32)
+        };
+        for compute in [false, true] {
+            let (stages, access) = if compute {
+                (super::LIST_SYNC_AFTER_STAGES_COMPUTE, super::LIST_SYNC_AFTER_ACCESS_COMPUTE)
+            } else {
+                (super::LIST_SYNC_AFTER_STAGES, super::LIST_SYNC_AFTER_ACCESS)
+            };
+            // The title's cull dispatch wrote, then the title waited for it
+            // (`request_sync_uav_barrier`: `CS -> LIST_SYNC_AFTER_*`).
+            let mut matrix = u64::from(super::UAV_PROD_CS) * super::UAV_LANES_BROADCAST_ALL;
+            assert!(!left_out(matrix, ClampPreSync::Stages(cs), compute));
+            matrix &= !(u64::from(super::UAV_PROD_CS) * super::uav_lanes_cleared_for(stages, access, compute));
+            // The clamp's wait for that dispatch is left out...
+            assert!(left_out(matrix, ClampPreSync::Stages(cs), compute), "compute {compute}");
+            assert!(left_out(matrix, ClampPreSync::BudgetOnly, compute));
+            // ...but not with `COPY` in it, nor the list's first (`All`).
+            assert!(!left_out(matrix, ClampPreSync::Stages(cs | copy), compute));
+            assert!(!left_out(matrix, ClampPreSync::All, compute));
+            // An earlier clamp's budget write (`COMPUTE_SHADING`) is waited for.
+            matrix |= u64::from(super::UAV_PROD_CS) * super::UAV_LANES_BROADCAST_ALL;
+            assert!(!left_out(matrix, ClampPreSync::Stages(cs), compute));
+            assert!(!left_out(matrix, ClampPreSync::BudgetOnly, compute));
         }
     }
 
