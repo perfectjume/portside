@@ -81,9 +81,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // A frame's texture passes within 8 ms together; helpers kept hot 350 us across
     // ask_once -> merge_under_writes -> refresh_front -> send::take.
     ("VICTORY_TEXSPK_PASS_MS", "8"),
-    ("VICTORY_PASSES_HOT", "350"),
-    // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
-    ("VICTORY_HELPER_PRIORITY", "1"),
+    // Helpers not kept spinning between passes, and at normal priority: on an 8 P-core CPU the
+    // spinning, raised helpers took the P-cores from the title's render workers (i9-13900K, RTX 4080,
+    // 1080p prison yard: 40.1 -> 41.5 fps). foxhound had 350 us hot and priority 1 for cutscene hitches
+    // (worst second 74.8 -> 63.8 ms); `--set VICTORY_PASSES_HOT=350 --set VICTORY_HELPER_PRIORITY=1` for that.
+    ("VICTORY_PASSES_HOT", "0"),
+    ("VICTORY_HELPER_PRIORITY", "0"),
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
@@ -1334,7 +1337,9 @@ mod tests {
             s.get(k).map(String::as_str)
         }
         assert_eq!(get(&s, "VICTORY_FAULT_UNLOCKED"), Some("1"));
-        assert_eq!(get(&s, "VICTORY_PASSES_HOT"), Some("350"));
+        assert_eq!(get(&s, "VICTORY_PASSES_HOT"), Some("0"));
+        assert_eq!(get(&s, "VICTORY_HELPER_PRIORITY"), Some("0"));
+        assert_eq!(get(&s, "VICTORY_WINDOWS_BAR_MB"), Some("4096"));
         assert_eq!(get(&s, "VICTORY_PLACED_READS"), None);
         assert_eq!(get(&s, "VICTORY_PLACED_ORDER"), None);
         assert_eq!(get(&s, "VICTORY_JOIN_PARTS"), Some("16"));
@@ -1342,9 +1347,9 @@ mod tests {
         assert_eq!(get(&s, "VICTORY_AHEAD_GAP_KB"), Some("256"));
 
         let mut o = options();
-        o.more = vec!["VICTORY_FAULT_UNLOCKED=0".to_owned(), "VICTORY_PASSES_HOT=0".to_owned()];
+        o.more = vec!["VICTORY_FAULT_UNLOCKED=0".to_owned(), "VICTORY_PASSES_HOT=350".to_owned()];
         let (s, _) = settings(&o, &[], None);
         assert_eq!(get(&s, "VICTORY_FAULT_UNLOCKED"), Some("0"));
-        assert_eq!(get(&s, "VICTORY_PASSES_HOT"), Some("0"));
+        assert_eq!(get(&s, "VICTORY_PASSES_HOT"), Some("350"));
     }
 }

@@ -2386,6 +2386,15 @@ static BESIDE: Bits = Bits::new();
 /// for anything to be taken, is in the guards' notes when the asking is.
 static OPENING: Bits = Bits::new();
 
+/// The blocks of [`OPENING`] whose protection the fault has changed already:
+/// writable now. Set after the `VirtualProtect`, cleared by the settle before
+/// `OPENING` is; while `OPENING` is set nothing guards the block again (that
+/// takes the lock, which settles first). Another thread's fault on the block
+/// meanwhile looks at this bit instead of asking the system (`VirtualQuery`)
+/// over and over, which held up the very `VirtualProtect` it waited for: a
+/// convoy on the address space's lock among the title's threads.
+static OPEN_DONE: Bits = Bits::new();
+
 /// The other views of the pages of the blocks in [`OPENING`]: written by way
 /// of a view a fault opened, and read-only still. Told as written at every
 /// asking, and not noted clean or published, until the fault is settled,
@@ -2496,6 +2505,9 @@ fn open_unlocked(block: usize) -> bool {
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
         done = false;
     }
+    if done {
+        OPEN_DONE.set(block);
+    }
     #[cfg(feature = "diagnostics")]
     let told = others.len();
     // After the protection: who settles it may let the block be guarded again.
@@ -2560,6 +2572,7 @@ fn settle(g: &mut Guards) {
         for &other in &others {
             TOLD.clear(other);
         }
+        OPEN_DONE.clear(block);
         OPENING.clear(block);
     }
 }
@@ -5197,7 +5210,8 @@ pub(crate) fn install() {
             // microseconds, with no lock waited for.
             let began = std::time::Instant::now();
             while OPENING.any(block, block + 1) && began.elapsed().as_micros() < 100 {
-                if writable(at) {
+                // (The bit, not the system: see `OPEN_DONE`.)
+                if OPEN_DONE.any(block, block + 1) {
                     #[cfg(feature = "diagnostics")]
                     crate::faultbook::note(crate::faultbook::What::Open, block, began.elapsed().as_nanos() as usize, 0);
                     return EXCEPTION_CONTINUE_EXECUTION;
