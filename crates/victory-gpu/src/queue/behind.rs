@@ -53,7 +53,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
-    Ordering::{Acquire, Relaxed, SeqCst},
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -1825,6 +1825,10 @@ impl Work for Job {
                     });
                     super::show_planes(&texture.texture, state, over, shown);
                 }
+                // (For `VICTORY_PRESENT_GPU_LAG`: what the card must finish for this present.)
+                let sent = PRESENTS_SENT.load(Relaxed) + 1;
+                PRESENT_MARKS[(sent % 64) as usize].store(crate::host::submissions().0, Release);
+                PRESENTS_SENT.store(sent, Release);
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
@@ -2183,6 +2187,54 @@ pub(super) fn present(
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
+    STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    let asked = PRESENTS_ASKED.fetch_add(1, Relaxed) + 1;
+    if let Some(lag) = present_gpu_lag() {
+        wait_card_behind(asked, lag);
+    }
+}
+
+/// `VICTORY_PRESENT_GPU_LAG=<k>`: the title's present of frame `n` returns only once the card
+/// has run everything sent up to its present of frame `n - k` (unset or 0: not waited for).
+/// On the console the title's frame pacing follows the display, and a title that reuses its
+/// per-frame memory every `k + 1` frames finds the card done with it; our frame clock does
+/// not wait for the card, so at high frame rates the title can write a frame's memory while
+/// the card still reads it (characters' clothes black for one frame above ~38 fps, 2026-11-30).
+fn present_gpu_lag() -> Option<u64> {
+    static LAG: OnceLock<Option<u64>> = OnceLock::new();
+    *LAG.get_or_init(|| {
+        let lag = number("VICTORY_PRESENT_GPU_LAG").map(|n| n as u64).filter(|&n| n > 0);
+        tracing::info!(?lag, "presents wait for the card (VICTORY_PRESENT_GPU_LAG)");
+        lag
+    })
+}
+
+/// Presents the title made, and presents our line has sent (with the newest submission begun
+/// when it was, by present number in a ring).
+static PRESENTS_ASKED: AtomicU64 = AtomicU64::new(0);
+static PRESENTS_SENT: AtomicU64 = AtomicU64::new(0);
+static PRESENT_MARKS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+
+/// Waits (at most 200 ms) until present `asked - lag` was sent and the card finished all that
+/// was begun by then.
+fn wait_card_behind(asked: u64, lag: u64) {
+    let Some(target) = asked.checked_sub(lag).filter(|&t| t > 0) else { return };
+    let began = Instant::now();
+    let _waiting = crate::timeline::span("a present waits for the card");
+    loop {
+        let sent = PRESENTS_SENT.load(Acquire);
+        if sent >= target {
+            let mark = PRESENT_MARKS[(target % 64) as usize].load(Acquire);
+            let (_, finished) = crate::host::submissions();
+            if finished >= mark {
+                break;
+            }
+        }
+        if began.elapsed() > Duration::from_millis(200) {
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 

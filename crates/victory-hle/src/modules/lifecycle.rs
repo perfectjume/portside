@@ -245,6 +245,7 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (ex_style, x, y) = offscreen(parent, style, ex_style, x, y, width);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -253,6 +254,21 @@ pub extern "system" fn CreateWindowExW(
     };
     hook(hwnd);
     hwnd
+}
+
+/// `VICTORY_WINDOW_OFFSCREEN=1` (for unattended test runs): the title's top-level window is
+/// made left of every monitor, never activated and without a taskbar button, so it neither
+/// shows nor takes the keyboard from whoever works at the PC; it still renders and presents
+/// (scripted keys, `VICTORY_KEYS_FILE`, drive it without focus).
+fn offscreen(parent: HWND, style: u32, ex_style: u32, x: i32, y: i32, width: i32) -> (u32, i32, i32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_OFFSCREEN").is_some_and(|v| v == "1"));
+    if !on || !parent.is_null() || style & wm::WS_CHILD != 0 {
+        return (ex_style, x, y);
+    }
+    // SAFETY: a plain metrics query.
+    let left = unsafe { wm::GetSystemMetrics(wm::SM_XVIRTUALSCREEN) };
+    (ex_style | wm::WS_EX_NOACTIVATE | wm::WS_EX_TOOLWINDOW, left - width.max(640) - 400, 0)
 }
 
 /// See [`CreateWindowExW`].
@@ -271,6 +287,7 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (ex_style, x, y) = offscreen(parent, style, ex_style, x, y, width);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
