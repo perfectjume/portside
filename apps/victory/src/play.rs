@@ -70,6 +70,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
+    // Windows of title memory in card memory the CPU maps (resizable BAR), up to 4 GiB, while a
+    // fifth of the card's budget is free: shaders stop reading them over the bus. RTX 4080, 1080p,
+    // prison yard: 35.7 -> 39.2 fps (with VICTORY_PORT_CONSTANTS off, 39.8); 8192 no better.
+    ("VICTORY_WINDOWS_BAR_MB", "4096"),
     // Write-watch & guard machinery: unlocked write faults avoid GUARDS mutex convoy,
     // and 256 KiB ahead-gap avoids walking clean kernel PTEs between sparse allocations.
     ("VICTORY_FAULT_UNLOCKED", "1"),
