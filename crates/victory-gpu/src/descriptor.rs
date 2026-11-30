@@ -211,9 +211,11 @@ fn mirror_in_heap(heap: &Heap, handle: u64) {
     };
     // Fast path: once `Heap::host()` has initialized the `OnceLock` (after
     // draining `pending`), skip locking `heap.pending` completely.
+    // (The title's own write: with `host::mirror_owe`, not waited for when a
+    // helper holds the slot's lock.)
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror(index, handle, false);
+            host.mirror_or_owe(index, handle);
         }
         return;
     }
@@ -223,8 +225,28 @@ fn mirror_in_heap(heap: &Heap, handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                host.mirror_or_owe(index, handle);
             }
+        }
+    }
+}
+
+/// The title's writes of views left to the holders of their slots' locks
+/// (`VICTORY_MIRROR_OWE=1`, [`host::mirror_owe`]) are made, in every heap:
+/// where our threads begin work for what the title sent after them (a chunk
+/// of a list's translation, a round of the heaps' records, a submission's
+/// preparing). One load when none is owed.
+#[cfg(windows)]
+pub(crate) fn settle_owed() {
+    if !host::owed_any() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while the lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            host.settle_owed();
         }
     }
 }
@@ -666,6 +688,9 @@ fn sync_copied_before(frame: u64) {
 #[cfg(windows)]
 fn sync_heaps_pages() {
     use std::sync::atomic::Ordering::Relaxed;
+    // What the title's threads left to the slots' locks, before the round
+    // reads the slots it finds written.
+    settle_owed();
     if !sync_on() {
         return;
     }
@@ -1219,6 +1244,18 @@ pub(crate) fn sync_line(frames: f64) {
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let backoffs = host::MADE_BACKOFFS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+    let owed = [0, 1, 2].map(|i| host::OWED[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if backoffs > 0.0 || owed[0] > 0.0 {
+        tracing::info!(
+            "slot locks per frame: {backoffs:.1} times a batch of the heaps' records let go of the ones it held to wait for \
+             one (VICTORY_MADE_BACKOFF=0: held them); {:.1} views the title's threads wrote left to the lock's holder \
+             (VICTORY_MIRROR_OWE=1), {:.1} made by that slot's next mirror, {:.1} by a settle or a later write",
+            owed[0],
+            owed[1],
+            owed[2]
+        );
+    }
     let quick = [0, 1].map(|i| host::SPANS_QUICK[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     if quick[0] > 0.0 || sync_jobs().0 == SYNC_PAGES_FINE {
         tracing::info!(
