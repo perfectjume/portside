@@ -9669,6 +9669,11 @@ impl Host {
         late: bool,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let called = std::time::Instant::now();
+        // The title's writes of views left to the slots' locks
+        // (`VICTORY_MIRROR_OWE=1`): made before these lists are prepared and
+        // sent, as the title wrote them before it sent the lists. (Before the
+        // submission lock: making a view may make its texture's host copy.)
+        crate::descriptor::settle_owed();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // One submission at a time from preparation to copy-back: snapshots

@@ -123,6 +123,221 @@ impl Made {
         self.locks[id].0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Lock `id` if nobody holds it.
+    fn try_lock_by_id(&self, id: usize) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.locks[id].0.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// The locks `ids` (ascending, each once), all held together: a batch of
+    /// the heaps' records commits its slots under them
+    /// ([`HostHeap::mirror_words_batch`]).
+    ///
+    /// With [`made_backoff`], none of them is held while this waits for
+    /// another: they are tried in turn, and at one that is held the others
+    /// are let go, that one is waited for alone (and kept), and the rest
+    /// tried again. Taken in order and waited for one by one, as before, a
+    /// batch held the first of its 64 while it waited for the next behind
+    /// another batch, which waited behind a third: the title's job threads,
+    /// which write views into slots under those locks, waited 2.2 ms a
+    /// frame (3.8 ms in one go) for the `victory-records` helpers, and the
+    /// locks with the lowest numbers (taken first, so held longest) were the
+    /// ones waited for (timeline2, 2026-11-30). What is done under them is
+    /// unchanged; only no one waits while holding one. After
+    /// [`BACKOFF_ROUNDS`] rounds it takes them in order, as before (never a
+    /// deadlock: ascending).
+    fn lock_all(&self, ids: &[usize]) -> Vec<std::sync::MutexGuard<'_, ()>> {
+        if !made_backoff() {
+            return ids.iter().map(|&id| self.lock_by_id(id)).collect();
+        }
+        let mut held: Vec<Option<std::sync::MutexGuard<'_, ()>>> = ids.iter().map(|_| None).collect();
+        for _ in 0..BACKOFF_ROUNDS {
+            let mut busy = None;
+            for (n, &id) in ids.iter().enumerate() {
+                if held[n].is_some() {
+                    continue;
+                }
+                match self.try_lock_by_id(id) {
+                    Some(guard) => held[n] = Some(guard),
+                    None => {
+                        busy = Some(n);
+                        break;
+                    }
+                }
+            }
+            let Some(n) = busy else {
+                return held.into_iter().flatten().collect();
+            };
+            MADE_BACKOFFS.fetch_add(1, Ordering::Relaxed);
+            held.iter_mut().for_each(|guard| *guard = None);
+            // Holding none of them: waits for this one alone.
+            held[n] = Some(self.lock_by_id(ids[n]));
+        }
+        held.iter_mut().for_each(|guard| *guard = None);
+        ids.iter().map(|&id| self.lock_by_id(id)).collect()
+    }
+}
+
+/// Rounds of [`Made::lock_all`] before it waits for the locks in order.
+const BACKOFF_ROUNDS: usize = 16;
+
+/// Times [`Made::lock_all`] let go of what it held to wait for a lock alone.
+pub(crate) static MADE_BACKOFFS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a batch of the heaps' records waits for a slot lock holding none
+/// of the others ([`Made::lock_all`]; `VICTORY_MADE_BACKOFF=0`: in order,
+/// holding those taken, as before). Read once. On by default: the same locks
+/// are held for the same work, only taken otherwise.
+fn made_backoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MADE_BACKOFF").is_none_or(|v| v != "0"))
+}
+
+/// Whether a view the title's own thread writes into a slot whose lock a
+/// helper holds is left to the next holder instead of waited for
+/// (`VICTORY_MIRROR_OWE=1`; off by default: waited for, as before). Read
+/// once ([`HostHeap::mirror_or_owe`]).
+///
+/// The title needs nothing back from the write: it only has to be in the host
+/// heap before anything of ours reads the slot for work the title sent after
+/// it. Such a write is made by the next `mirror` of that slot before its own
+/// (the slot's lock taken: [`HostHeap::lock_slot`]), and all of them by
+/// [`super::settle_owed`] where a chunk of a list's calls begins to be
+/// translated, where a round of the heaps' records and a submission begin,
+/// and at the heap passes over buffers and textures, each from the record the
+/// title has there then (a later write of the slot is never undone by an
+/// earlier one). Off by default: what else reads a slot's host state without
+/// its lock between the write and those points (flips, evictions, slots of
+/// textures found unmapped) sees it as before the write, which a waited-for
+/// write never let it; and a write after the title sent a list, while the
+/// list waits on the card, is made at the next of those points.
+pub(crate) fn mirror_owe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIRROR_OWE").is_some_and(|v| v == "1"))
+}
+
+/// Writes owed to the slots' locks ([`mirror_owe`]), in all heaps: none is
+/// looked for while this is 0.
+static OWED_ANY: AtomicU64 = AtomicU64::new(0);
+
+/// Writes owed, since the start: left to the lock's next holder, made by
+/// that slot's next `mirror`, made by a settle ([`super::settle_owed`]).
+pub(crate) static OWED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// One lock's writes owed ([`Owed`]).
+#[repr(align(64))]
+#[derive(Default)]
+struct OwedShard {
+    /// Whether `slots` holds any (set and cleared under its lock).
+    any: std::sync::atomic::AtomicBool,
+    /// The slots and the title handles of their records, in the order
+    /// written.
+    slots: Mutex<Vec<(u32, u64)>>,
+}
+
+/// The title's writes left for the holder of their slot's lock
+/// ([`HostHeap::mirror_or_owe`]): for each lock of [`Made`] (none unless
+/// [`mirror_owe`]).
+struct Owed {
+    shards: Box<[OwedShard]>,
+    /// How many entries wait in `shards`.
+    count: AtomicU64,
+}
+
+impl Owed {
+    fn new() -> Self {
+        Self::with(mirror_owe())
+    }
+
+    /// With `on`, a shard for each lock; else none (nothing is owed).
+    fn with(on: bool) -> Self {
+        let n = if on { Made::LOCKS } else { 0 };
+        Owed { shards: (0..n).map(|_| OwedShard::default()).collect(), count: AtomicU64::new(0) }
+    }
+
+    /// Slot `index`'s record at `handle` is owed under lock `id`.
+    fn push(&self, id: usize, index: u32, handle: u64) {
+        let Some(shard) = self.shards.get(id) else {
+            return;
+        };
+        // (Counted first: a count may say one more than there is, never
+        // fewer.)
+        self.count.fetch_add(1, Ordering::AcqRel);
+        OWED_ANY.fetch_add(1, Ordering::AcqRel);
+        let mut slots = shard.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.push((index, handle));
+        shard.any.store(true, Ordering::Release);
+    }
+
+    /// The entries owed under lock `id` (`only`: of that slot alone), taken
+    /// out; in the order written, each slot once (its latest handle).
+    fn take(&self, id: usize, only: Option<u32>) -> Vec<(u32, u64)> {
+        let Some(shard) = self.shards.get(id) else {
+            return Vec::new();
+        };
+        if !shard.any.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut slots = shard.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut taken = match only {
+            None => std::mem::take(&mut *slots),
+            Some(index) => {
+                if !slots.iter().any(|&(i, _)| i == index) {
+                    return Vec::new();
+                }
+                let (mine, rest): (Vec<_>, Vec<_>) = slots.drain(..).partition(|&(i, _)| i == index);
+                *slots = rest;
+                mine
+            }
+        };
+        shard.any.store(!slots.is_empty(), Ordering::Release);
+        drop(slots);
+        let n = taken.len() as u64;
+        self.count.fetch_sub(n, Ordering::AcqRel);
+        OWED_ANY.fetch_sub(n, Ordering::AcqRel);
+        // A slot written twice is made once, from what it holds now.
+        let mut seen = std::collections::HashSet::with_capacity(taken.len());
+        taken.retain(|&(index, _)| seen.insert(index));
+        taken
+    }
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        let n = *self.count.get_mut();
+        if n > 0 {
+            OWED_ANY.fetch_sub(n, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Whether any write is owed in any heap ([`mirror_owe`]).
+pub(crate) fn owed_any() -> bool {
+    OWED_ANY.load(Ordering::Acquire) != 0
+}
+
+/// A slot's lock, held ([`HostHeap::lock_slot`]), with what the writes owed
+/// under it that were made found stale: made null once it is let go
+/// ([`HostHeap::unmake_stale`]).
+struct SlotHeld<'a> {
+    heap: &'a HostHeap,
+    guard: Option<std::sync::MutexGuard<'a, ()>>,
+    stale: Vec<(u32, Vec<(u32, u64)>)>,
+}
+
+impl Drop for SlotHeld<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        for (index, stale) in std::mem::take(&mut self.stale) {
+            self.heap.unmake_stale(index, stale);
+        }
+    }
+}
+
+impl Made {
     fn get(&self, index: u32) -> Option<u64> {
         Some(self.keys.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
     }
@@ -324,6 +539,9 @@ pub(crate) struct HostHeap {
     written: Vec<std::sync::atomic::AtomicU32>,
     /// The record (view index and generation) each slot was last made from.
     made: Made,
+    /// Writes of the title's threads left to the holders of their slots'
+    /// locks ([`mirror_owe`]).
+    owed: Owed,
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
@@ -2786,6 +3004,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             made: Made::new(count as usize),
+            owed: Owed::new(),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
@@ -5542,21 +5761,42 @@ impl HostHeap {
         if index >= self.count {
             return None;
         }
+        if let Some(view) = self.quick_view(index, words) {
+            return Some(view);
+        }
+        let held = self.lock_slot(index);
+        let (view, stale) = self.mirror_held(index, handle, words, for_draw);
+        drop(held);
+        self.unmake_stale(index, stale);
+        view
+    }
+
+    /// The view of record `words` (`[tag, i, generation]`) if slot `index`
+    /// is made from it and nothing has changed it since: nothing to do.
+    ///
+    /// Most of the asks, from five recording threads, behind one lock while
+    /// another held it to make a descriptor (15 % of a recording thread's
+    /// time in the opening, profile cpu-1).
+    fn quick_view(&self, index: u32, words: [u32; 3]) -> Option<View> {
         let [tag, i, generation] = words;
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
-        // Made from this record, and nothing has changed it: most of the
-        // asks, from five recording threads, behind one lock while another
-        // held it to make a descriptor (15 % of a recording thread's time in
-        // the opening, profile cpu-1).
         if tag == VIEW_TAG
             && quick_mirror()
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
-            && let Some(view) = view_at(i, generation)
         {
-            return Some(view);
+            return view_at(i, generation);
         }
-        let held = self.made.lock(index);
+        None
+    }
+
+    /// [`HostHeap::mirror_words`] past its quick look, under slot `index`'s
+    /// lock, which the caller holds and keeps: the view, and the slots the
+    /// write made stale, which the caller makes null when it has let go of
+    /// the lock ([`HostHeap::unmake_stale`]).
+    fn mirror_held(&self, index: u32, handle: u64, words: [u32; 3], for_draw: bool) -> (Option<View>, Vec<(u32, u64)>) {
+        let [tag, i, generation] = words;
+        let key = u64::from(generation) << 32 | u64::from(i);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
@@ -5571,7 +5811,7 @@ impl HostHeap {
                 // Left for later and stale since: out of the sets and the stride table.
                 let _ = self.note_buffer(index, None, false);
             }
-            return None;
+            return (None, Vec::new());
         };
         if shown != key {
             // Views of other textures in the memory this one describes
@@ -5602,9 +5842,7 @@ impl HostHeap {
                 let kin = kin(&old, &view);
                 if kin == Kin::Same {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    drop(held);
-                    self.unmake_stale(index, stale);
-                    return Some(view);
+                    return (Some(view), stale);
                 }
                 // And of another texture that can stand for it
                 // ([`keep_shown`]): black, then grey for a frame or two is
@@ -5613,9 +5851,7 @@ impl HostHeap {
                     let kept = kin.kept(keep_shown());
                     rewritten(kin, kept);
                     if kept {
-                        drop(held);
-                        self.unmake_stale(index, stale);
-                        return Some(view);
+                        return (Some(view), stale);
                     }
                 }
             }
@@ -5631,9 +5867,7 @@ impl HostHeap {
                     // while it waits: nothing more to do.
                     let own = (std::ptr::from_ref(self) as usize, index, key);
                     if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
-                        drop(held);
-                        self.unmake_stale(index, stale);
-                        return Some(view);
+                        return (Some(view), stale);
                     }
                     let old = view_at(shown as u32, (shown >> 32) as u32);
                     let kept = old.is_some_and(|old| match kin(&old, &view) {
@@ -5654,9 +5888,7 @@ impl HostHeap {
                     let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
                     FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                     NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    drop(held);
-                    self.unmake_stale(index, stale);
-                    return Some(view);
+                    return (Some(view), stale);
                 }
                 resolved_view = resolved;
             }
@@ -5683,10 +5915,95 @@ impl HostHeap {
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
-            drop(held);
-            self.unmake_stale(index, stale);
+            return (Some(view), stale);
         }
-        Some(view)
+        (Some(view), Vec::new())
+    }
+
+    /// Slot `index`'s lock ([`Made`]), with the title's writes owed to that
+    /// slot ([`mirror_owe`]) made first, as if the thread that wrote them
+    /// had taken the lock before this one.
+    fn lock_slot(&self, index: u32) -> SlotHeld<'_> {
+        let id = Made::lock_id(index);
+        let guard = self.made.lock_by_id(id);
+        self.held_settled(id, guard, Some(index))
+    }
+
+    /// Lock `id`, held (`guard`), with the title's writes owed under it made
+    /// (`only`: those of that slot), each from the record its slot holds
+    /// now: a later write of the slot is never undone by an earlier one.
+    fn held_settled<'a>(&'a self, id: usize, guard: std::sync::MutexGuard<'a, ()>, only: Option<u32>) -> SlotHeld<'a> {
+        let mut held = SlotHeld { heap: self, guard: Some(guard), stale: Vec::new() };
+        let owed = self.owed.take(id, only);
+        if owed.is_empty() {
+            return held;
+        }
+        OWED[if only.is_some() { 1 } else { 2 }].fetch_add(owed.len() as u64, Ordering::Relaxed);
+        for (index, handle) in owed {
+            let mut record = [0u8; 12];
+            if !crate::host::read_into(handle as *const u8, &mut record) {
+                continue;
+            }
+            let word = |n: usize| u32::from_le_bytes([record[4 * n], record[4 * n + 1], record[4 * n + 2], record[4 * n + 3]]);
+            let (_, stale) = self.mirror_held(index, handle, [word(0), word(1), word(2)], false);
+            if !stale.is_empty() {
+                held.stale.push((index, stale));
+            }
+        }
+        held
+    }
+
+    /// [`HostHeap::mirror`] of a view the title's own thread wrote at
+    /// `handle` (made or copied there by a call). With [`mirror_owe`], when
+    /// a helper holds the slot's lock the write is left to whoever takes the
+    /// lock next for that slot, or to [`HostHeap::settle_owed`], and the
+    /// title's thread goes on: it needs nothing back.
+    pub(crate) fn mirror_or_owe(&self, index: u32, handle: u64) {
+        if self.owed.shards.is_empty() || index >= self.count {
+            self.mirror(index, handle, false);
+            return;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory, just
+        // written by the title.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if self.quick_view(index, words).is_some() {
+            return;
+        }
+        let id = Made::lock_id(index);
+        let Some(guard) = self.made.try_lock_by_id(id) else {
+            self.owed.push(id, index, handle);
+            OWED[0].fetch_add(1, Ordering::Relaxed);
+            // Let go of meanwhile: made here after all.
+            if let Some(guard) = self.made.try_lock_by_id(id) {
+                drop(self.held_settled(id, guard, None));
+            }
+            return;
+        };
+        // (With those other threads of the title's left under this lock.)
+        let held = self.held_settled(id, guard, None);
+        let (_, stale) = self.mirror_held(index, handle, words, false);
+        drop(held);
+        self.unmake_stale(index, stale);
+    }
+
+    /// The title's writes owed in this heap ([`mirror_owe`]) are made, each
+    /// under its lock (waited for): before our threads read what the title
+    /// wrote ahead of the work they do for it.
+    pub(crate) fn settle_owed(&self) {
+        if self.owed.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        for (id, shard) in self.owed.shards.iter().enumerate() {
+            if shard.any.load(Ordering::Acquire) {
+                drop(self.held_settled(id, self.made.lock_by_id(id), None));
+            }
+        }
+    }
+
+    /// How many of the title's writes wait in this heap ([`mirror_owe`]).
+    #[cfg(test)]
+    fn owed_count(&self) -> u64 {
+        self.owed.count.load(Ordering::Acquire)
     }
 
     /// Batched version of [`HostHeap::mirror_words`] for `sync_heaps` (`for_draw = false`):
@@ -5918,14 +6235,15 @@ impl HostHeap {
                     return true;
                 }
 
-                // Phase 2: acquire the touched `Made` locks in ascending index
-                // order so concurrent batches and single-slot callers can never
+                // Phase 2: acquire the touched `Made` locks (in ascending index
+                // order, or none held while waiting for one: `Made::lock_all`)
+                // so concurrent batches and single-slot callers can never
                 // deadlock, then commit metadata and copy all staged slots in
                 // one coalesced `CopyDescriptors` / `CopyDescriptorsSimple` call.
                 let mut lock_ids: Vec<usize> = prepared.iter().map(|p| Made::lock_id(p.index)).collect();
                 lock_ids.sort_unstable();
                 lock_ids.dedup();
-                let made_guards: Vec<_> = lock_ids.iter().map(|&id| self.made.lock_by_id(id)).collect();
+                let made_guards = self.made.lock_all(&lock_ids);
 
                 let mut main_dsts: Vec<usize> = Vec::with_capacity(prepared.len());
                 let mut main_srcs: Vec<usize> = Vec::with_capacity(prepared.len());
@@ -10215,6 +10533,129 @@ mod tests {
             );
         }
         drop(backing);
+    }
+
+    /// A batch of the heaps' records that finds one of its slot locks held
+    /// holds none of the others while it waits for it (`Made::lock_all`):
+    /// the title's threads, which take one of them to write a view, go on.
+    /// When the held one is let go, the batch holds all of them.
+    #[test]
+    fn made_lock_all_holds_nothing_while_it_waits() {
+        if !made_backoff() {
+            return; // VICTORY_MADE_BACKOFF=0: in order, as before
+        }
+        let made = Made::new(1024);
+        let ids = [1usize, 2, 5, 7];
+        let busy = made.lock_by_id(5);
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let (made, ids) = (&made, &ids);
+            s.spawn(move || {
+                let all = made.lock_all(ids);
+                got_tx.send(all.len()).unwrap();
+                go_rx.recv().unwrap();
+                drop(all);
+            });
+            // While the batch waits for lock 5, its lower locks are free
+            // (taken in order and waited for one by one, 1 and 2 were held).
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(got_rx.try_recv().is_err(), "the batch cannot have lock 5 yet");
+            for id in [1usize, 2, 7] {
+                let mut free = false;
+                for _ in 0..200 {
+                    if let Some(guard) = made.try_lock_by_id(id) {
+                        drop(guard);
+                        free = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(free, "lock {id} held by a batch that waits for another");
+            }
+            drop(busy);
+            assert_eq!(got_rx.recv().unwrap(), ids.len(), "the batch holds all its locks");
+            for &id in ids {
+                assert!(made.try_lock_by_id(id).is_none(), "lock {id} held by the batch");
+            }
+            go_tx.send(()).unwrap();
+        });
+        for id in ids {
+            assert!(made.try_lock_by_id(id).is_some(), "lock {id} let go with the batch");
+        }
+    }
+
+    /// `VICTORY_MIRROR_OWE=1`: a view the title's thread writes into a slot
+    /// whose lock is held is not waited for. It is owed, and made from what
+    /// the slot holds when it is made: by a settle, by that slot's next
+    /// mirror, or by the title's next write under a free lock, before what
+    /// they do; never from an earlier record over a later one.
+    #[test]
+    fn title_write_under_a_held_lock_is_owed_then_made_in_order() {
+        let Some(mut heap) = HostHeap::new(true, 1024) else {
+            return; // no host GPU
+        };
+        heap.owed = Owed::with(true);
+        let sampler = |filter: u32| -> View {
+            // Filter, address U/V/W wrap, bias, anisotropy, comparison
+            // never, border colour, min/max level.
+            View::Sampler([filter, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff])
+        };
+        let mut mem = [0u32; 8];
+        let handle = mem.as_mut_ptr() as u64;
+        let write = |view: View| -> u64 {
+            crate::descriptor::record(handle, view);
+            // SAFETY: the slot just written.
+            let [_, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            u64::from(generation) << 32 | u64::from(i)
+        };
+        let index = 3u32;
+        let id = Made::lock_id(index);
+
+        // Held by a helper: the writes are owed, the title's thread goes on.
+        let a = write(sampler(0));
+        let held = heap.made.lock_by_id(id);
+        heap.mirror_or_owe(index, handle);
+        assert!(!heap.made(index), "a write under a held lock is not made at once");
+        assert_eq!(heap.owed_count(), 1);
+        let b = write(sampler(0x15));
+        assert_ne!(a, b);
+        heap.mirror_or_owe(index, handle);
+        assert_eq!(heap.owed_count(), 2);
+        drop(held);
+        // Made once, from what the slot holds now (`b`), not `a` over it.
+        heap.settle_owed();
+        assert_eq!(heap.owed_count(), 0);
+        assert_eq!(heap.made.get(index), Some(b));
+
+        // The slot's next mirror makes what is owed to it before its own.
+        let held = heap.made.lock_by_id(id);
+        let c = write(sampler(0x55));
+        heap.mirror_or_owe(index, handle);
+        assert_eq!(heap.made.get(index), Some(b));
+        drop(held);
+        // (As a draw that reads the slot through a table would.)
+        // SAFETY: the slot just written.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        assert!(heap.mirror_words(index, handle, words, true).is_some());
+        assert_eq!(heap.owed_count(), 0);
+        assert_eq!(heap.made.get(index), Some(c));
+
+        // Another slot under the same lock waits for a settle or the next
+        // write there; the title's next write under the free lock makes it.
+        let other = index + Made::LOCKS as u32;
+        let mut other_mem = [0u32; 8];
+        let other_handle = other_mem.as_mut_ptr() as u64;
+        crate::descriptor::record(other_handle, sampler(0x01));
+        let held = heap.made.lock_by_id(id);
+        heap.mirror_or_owe(other, other_handle);
+        drop(held);
+        let d = write(sampler(0x14));
+        assert!(!heap.made(other));
+        heap.mirror_or_owe(index, handle);
+        assert_eq!(heap.owed_count(), 0);
+        assert!(heap.made(other), "the owed slot under that lock is made by the next write there");
+        assert_eq!(heap.made.get(index), Some(d));
     }
 
     /// Thread-local dynamic bump slabs amortize `DynamicPool::next` locks and

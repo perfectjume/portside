@@ -591,6 +591,10 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
+            // Views the title's threads wrote before these calls and left to
+            // the slots' locks (`VICTORY_MIRROR_OWE=1`): made before the
+            // calls that may read them are.
+            crate::descriptor::settle_owed();
             let (calls, closed) = crate::descriptor::host::with_list_views(&mut views, || {
                 translate(back, &chunk, || self.abandoned.load(Acquire))
             });

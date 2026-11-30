@@ -2067,6 +2067,9 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) -> bool {
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
 fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
+    // The title's writes left to the slots' locks (`VICTORY_MIRROR_OWE=1`)
+    // are among the buffer views before they are looked at.
+    host.settle_owed();
     let started = std::time::Instant::now();
     // Per host heap: the host copy and range each slot's buffer view reads,
     // plus an incrementally maintained per-copy `[from, to)` table (`ByCopy`).
@@ -5086,6 +5089,13 @@ impl State {
             }
         }
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
+        // The title's writes left to the slots' locks (`VICTORY_MIRROR_OWE=1`)
+        // are in the queue before it is looked at. (Not in a bake's pass,
+        // which makes what it makes for the bake's own list: those were made
+        // where the bake's calls began to be translated.)
+        if !crate::texture::BAKING.get() {
+            host.settle_owed();
+        }
         let entered = std::time::Instant::now();
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
