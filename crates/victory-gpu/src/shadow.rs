@@ -2406,6 +2406,120 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     wide(jobs);
 }
 
+/// Work begun by [`wide_begin`]: the numbers `0..n`, each done once by
+/// whichever thread takes it first.
+struct Begun {
+    work: Box<dyn Fn(usize) + Send + Sync>,
+    n: usize,
+    /// The next number to take.
+    next: AtomicUsize,
+    /// Numbers not done yet.
+    left: AtomicUsize,
+    /// A number's work panicked (then [`WideBegun::finish`] does).
+    panicked: std::sync::atomic::AtomicBool,
+    done_lock: Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+impl Begun {
+    /// Does numbers nobody took yet, until none is left. (A thread that comes
+    /// after the last was taken does nothing.)
+    fn help(&self) {
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= self.n {
+                return;
+            }
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.work)(i)));
+            if ran.is_err() {
+                self.panicked.store(true, Ordering::Relaxed);
+            }
+            if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _g = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.done.notify_all();
+            }
+        }
+    }
+
+    /// Until every number is done.
+    fn wait(&self) {
+        spin(|| self.left.load(Ordering::Acquire) == 0);
+        if self.left.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.left.load(Ordering::Acquire) > 0 {
+            g = self.done.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Work on the kept threads that the caller does not wait for yet
+/// ([`wide_begin`]): [`WideBegun::finish`] (or the drop) helps with what is
+/// left and returns when all of it is done.
+pub(crate) struct WideBegun(Option<Arc<Begun>>);
+
+impl WideBegun {
+    /// Takes what nobody took yet, then waits for the rest: when it returns
+    /// every number's work is done (its writes seen by this thread).
+    pub(crate) fn finish(mut self) {
+        if let Some(begun) = self.0.take() {
+            begun.help();
+            begun.wait();
+            assert!(!begun.panicked.load(Ordering::Relaxed), "a job of wide_begin panicked");
+        }
+    }
+}
+
+impl Drop for WideBegun {
+    fn drop(&mut self) {
+        // (Whatever the work writes may be let go behind this.)
+        if let Some(begun) = self.0.take() {
+            begun.help();
+            begun.wait();
+        }
+    }
+}
+
+/// [`wide_each`] that returns at once: `work` is called with every number
+/// under `n` by the kept threads, and by the caller when it waits
+/// ([`WideBegun::finish`]), so that the caller does other work meanwhile.
+/// Through the queue of jobs ([`wide`]), not the one batch of
+/// [`wide_each_ref`], which stays free for others meanwhile. A helper that
+/// comes when every number is taken finds nothing to do.
+pub(crate) fn wide_begin(n: usize, work: Box<dyn Fn(usize) + Send + Sync>) -> WideBegun {
+    if n == 0 {
+        return WideBegun(None);
+    }
+    let begun = Arc::new(Begun {
+        work,
+        n,
+        next: AtomicUsize::new(0),
+        left: AtomicUsize::new(n),
+        panicked: std::sync::atomic::AtomicBool::new(false),
+        done_lock: Mutex::new(()),
+        done: std::sync::Condvar::new(),
+    });
+    let workers = workers();
+    let helpers = n.min(wide_threads());
+    // (Nobody waits on it: `Begun` counts what is done.)
+    let waiter = WideWaiter::new(helpers);
+    {
+        let mut state = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        workers.there.fetch_add(helpers, Ordering::AcqRel);
+        for _ in 0..helpers {
+            let begun = begun.clone();
+            state.jobs.push_back((Box::new(move || begun.help()), waiter.clone()));
+        }
+    }
+    if helpers >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        (0..helpers).for_each(|_| workers.more.notify_one());
+    }
+    WideBegun(Some(begun))
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
@@ -2690,6 +2804,41 @@ mod wide_tests {
         super::set_passes_hot(None);
         stop.store(true, Ordering::Relaxed);
         busy_threads.into_iter().for_each(|t| t.join().unwrap());
+    }
+
+    /// Work begun with [`super::wide_begin`] is done once per number, the
+    /// caller doing other work (and other passes) meanwhile; `finish`, and a
+    /// drop, return only when all of it is done.
+    #[test]
+    fn begun_work_runs_every_number_once_and_is_waited_for() {
+        for n in [0usize, 1, 2, 7, 64, 1000] {
+            for drop_it in [false, true] {
+                let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect());
+                let counted = seen.clone();
+                let begun = super::wide_begin(
+                    n,
+                    Box::new(move |i| {
+                        if i % 16 == 0 {
+                            busy(20);
+                        }
+                        counted[i].fetch_add(1, Ordering::Relaxed);
+                    }),
+                );
+                // Meanwhile a pass of its own on the same threads.
+                let other = Arc::new(AtomicUsize::new(0));
+                let o = other.clone();
+                super::wide_each(9, move |_| {
+                    o.fetch_add(1, Ordering::Relaxed);
+                });
+                assert_eq!(other.load(Ordering::Relaxed), 9);
+                if drop_it {
+                    drop(begun);
+                } else {
+                    begun.finish();
+                }
+                assert!(seen.iter().all(|c| c.load(Ordering::Relaxed) == 1), "{n} numbers (dropped: {drop_it})");
+            }
+        }
     }
 
     /// With the helpers kept awake ([`super::hot`]), every job still runs
