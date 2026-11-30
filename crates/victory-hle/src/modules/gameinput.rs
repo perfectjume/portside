@@ -43,6 +43,14 @@ pub(super) fn is_key_down(vk: u8) -> bool {
     host::is_key_down(vk)
 }
 
+/// The keys `VICTORY_KEYS` / `VICTORY_KEYS_FILE` hold now (empty without
+/// them), so `mnk::sample()` presses their bound buttons too: a benchmark
+/// driver can get past the title screen and skip cutscenes unattended.
+#[cfg(windows)]
+pub(super) fn scripted_keys() -> Vec<u8> {
+    host::scripted_keys()
+}
+
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
 pub(crate) fn stop_rumble() {
@@ -1446,6 +1454,11 @@ mod host {
     fn raw_vk_down(vk: u8) -> bool {
         let idx = usize::from(vk);
         (RAW_KEYS[idx >> 6].load(Ordering::Acquire) & (1u64 << (idx & 63))) != 0
+    }
+
+    /// The scripted keys held now (`VICTORY_KEYS`, `VICTORY_KEYS_FILE`).
+    pub(super) fn scripted_keys() -> Vec<u8> {
+        scripted()
     }
 
     /// Lock-free virtual-key check shared with `mnk::sample()`. Disambiguates generic
