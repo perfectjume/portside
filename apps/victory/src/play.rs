@@ -74,6 +74,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // fifth of the card's budget is free: shaders stop reading them over the bus. RTX 4080, 1080p,
     // prison yard: 35.7 -> 39.2 fps (with VICTORY_PORT_CONSTANTS off, 39.8); 8192 no better.
     ("VICTORY_WINDOWS_BAR_MB", "4096"),
+    // The title's constants heap read in place (renderer port #1). Off, it goes through copies that
+    // can hold a frame older bytes while frames overlap on the card: characters' meshes stretched
+    // for 1-2 frames, 13-16 per 1000 frames at the cell window, 1-4 on (mostly hair moving, not
+    // glitches). Costs about 4 fps there (42.4 -> 38.0, 2026-11-30); the launcher sets it too.
+    ("VICTORY_PORT_CONSTANTS", "1"),
     // Write-watch & guard machinery: unlocked write faults avoid GUARDS mutex convoy,
     // and 256 KiB ahead-gap avoids walking clean kernel PTEs between sparse allocations.
     ("VICTORY_FAULT_UNLOCKED", "1"),
