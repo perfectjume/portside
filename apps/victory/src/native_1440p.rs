@@ -34,14 +34,20 @@ const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f6
 const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
-/// `IsOver1080p()` (`dispW >= 1921 || dispH >= 1081`): returns `false` at 1080p
-/// on Series X, flipping the `"hd"` datafile/UI condition off while `:xbsx`
-/// layouts still expect HD asset overrides.
+/// `IsOver1080p()` (`dispW >= 1921 || dispH >= 1081`, the display size the
+/// title set): returns `false` at 1080p on Series X, flipping the `"hd"`
+/// datafile/UI condition off while `:xbsx` layouts still expect HD asset
+/// overrides. Its two callers in the retail image: the `hd` data file
+/// condition's evaluator (name hash `0xb4b8f414`) and a lookup of HD
+/// overrides done only above 1080p. Forced true (`hd_ui`), a 1080p output
+/// gets the interface the title has at 1440p and 4K.
 const IS_OVER_1080P: u32 = 0x0274_ba10;
 const STOCK_IS_OVER_1080P: &str =
     "3e665a059c828742964bf13f678f4f6212a2a2a03bbcc0c2d10cff8c319dd347";
 /// Resolution-tiered UI asset selector (`cmp ebp, 1081`): lowered to `720` at
-/// 1080p so Series X selects the same HD UI asset tier as 1440p/4K.
+/// 1080p (`hd_ui`) so Series X selects the same HD UI asset tier as 1440p/4K.
+/// (It maps an asset's name to one of up to three variants by a height the
+/// title keeps, `>= 1081` or not, and one more flag.)
 const ASSET_TIER_CMP_1: u32 = 0x01a3_f650;
 const ASSET_TIER_CMP_2: u32 = 0x01a3_f692;
 const STOCK_ASSET_TIER_CMP: &str =
@@ -68,10 +74,15 @@ fn scanout_pool_size(width: u32, height: u32) -> Result<u32> {
 
 /// Patches `image` for a `output` SDR display (`(2560, 1440)` or `(1920, 1080)`)
 /// with the scene drawn at `render`. Returns the scene's size.
+///
+/// `hd_ui` (an output below 1440p only): the title's 1440p/4K interface tier
+/// is kept (`IS_OVER_1080P`, `ASSET_TIER_CMP_*` patched); without it, the
+/// title chooses its interface for the output as it is (its own 1080p tier).
 pub(super) fn prepare_output(
     image: &mut PreparedImage,
     output: (u32, u32),
     render: (u32, u32),
+    hd_ui: bool,
 ) -> Result<(u32, u32)> {
     let (out_w, out_h) = output;
     let (render_width, render_height) = render;
@@ -95,18 +106,23 @@ pub(super) fn prepare_output(
         mode_1440[..4].copy_from_slice(&out_w.to_le_bytes());
         mode_1440[4..8].copy_from_slice(&out_h.to_le_bytes());
 
-        // Keep Series X's `hd=true` UI asset/layout tier active at 1080p so
-        // Scaleform/Settings menus don't drop HD overrides and zoom/clip.
+        // With `hd_ui`: keep Series X's `hd=true` UI asset/layout tier active at
+        // 1080p so Scaleform/Settings menus don't drop HD overrides and zoom/clip.
+        // Without it the stock bytes are still checked: another build is refused either way.
         let is_over_1080p = field::<29>(image, IS_OVER_1080P)?;
         ensure!(same(&is_over_1080p[..], STOCK_IS_OVER_1080P), "unexpected HD resolution check");
-        // `mov al, 1; ret`
-        is_over_1080p[..3].copy_from_slice(&[0xb0, 0x01, 0xc3]);
+        if hd_ui {
+            // `mov al, 1; ret`
+            is_over_1080p[..3].copy_from_slice(&[0xb0, 0x01, 0xc3]);
+        }
 
         for rva in [ASSET_TIER_CMP_1, ASSET_TIER_CMP_2] {
             let cmp = field::<6>(image, rva)?;
             ensure!(same(&cmp[..], STOCK_ASSET_TIER_CMP), "unexpected asset tier height check");
-            // `cmp ebp, 720` (lowered from 1081).
-            cmp[2..6].copy_from_slice(&720u32.to_le_bytes());
+            if hd_ui {
+                // `cmp ebp, 720` (lowered from 1081).
+                cmp[2..6].copy_from_slice(&720u32.to_le_bytes());
+            }
         }
     }
 
@@ -136,12 +152,14 @@ pub(super) fn prepare_output(
 /// or at 1920x1080 with `render_1080p`. Returns the scene's size.
 pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
     let render = if render_1080p { (WIDTH_1080, HEIGHT_1080) } else { (WIDTH, HEIGHT) };
-    prepare_output(image, (WIDTH, HEIGHT), render)
+    // (A 1440p output is over 1080p for the title itself: `hd_ui` changes nothing.)
+    prepare_output(image, (WIDTH, HEIGHT), render, true)
 }
 
-/// Patches `image` for a native 1920x1080 output and 1920x1080 scene.
-pub(super) fn prepare_1080p(image: &mut PreparedImage) -> Result<(u32, u32)> {
-    prepare_output(image, (WIDTH_1080, HEIGHT_1080), (WIDTH_1080, HEIGHT_1080))
+/// Patches `image` for a native 1920x1080 output and 1920x1080 scene; with
+/// `hd_ui`, the interface the title has at 1440p and 4K is kept (`prepare_output`).
+pub(super) fn prepare_1080p(image: &mut PreparedImage, hd_ui: bool) -> Result<(u32, u32)> {
+    prepare_output(image, (WIDTH_1080, HEIGHT_1080), (WIDTH_1080, HEIGHT_1080), hd_ui)
 }
 
 /// The title's renderer selection: `mov eax, 6; cmovne eax, ecx` (the
@@ -232,27 +250,39 @@ mod tests {
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`
     /// (not part of the repository): the four fields hold what a 1080p output
-    /// needs; without it, nothing is checked.
+    /// needs, and the interface tier checks are patched with `hd_ui` only;
+    /// without it, nothing is checked.
     #[test]
     fn patches_the_retail_image_for_1080p() {
         let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
             return;
         };
         let bytes = std::fs::read(path).unwrap();
-        let mut image = victory_loader::prepare(&bytes).unwrap();
-        assert_eq!(prepare_1080p(&mut image).unwrap(), (WIDTH_1080, HEIGHT_1080));
-        let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
-        assert_eq!(mode[..4], WIDTH_1080.to_le_bytes());
-        assert_eq!(mode[4..8], HEIGHT_1080.to_le_bytes());
-        let mode_1440 = *field::<16>(&mut image, SDR_MODE_1440).unwrap();
-        assert_eq!(mode_1440[..4], WIDTH_1080.to_le_bytes());
-        assert_eq!(mode_1440[4..8], HEIGHT_1080.to_le_bytes());
-        let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
-        assert_eq!(scale, 1.0);
-        let load = *field::<8>(&mut image, UI_VIEWPORT_LOAD).unwrap();
-        let disp = i32::from_le_bytes(load[4..].try_into().unwrap());
-        assert_eq!(UI_VIEWPORT_LOAD.wrapping_add(8).wrapping_add_signed(disp), SDR_MODE);
-        assert!(prepare_1080p(&mut image).is_err());
+        for hd_ui in [true, false] {
+            let mut image = victory_loader::prepare(&bytes).unwrap();
+            assert_eq!(prepare_1080p(&mut image, hd_ui).unwrap(), (WIDTH_1080, HEIGHT_1080));
+            let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
+            assert_eq!(mode[..4], WIDTH_1080.to_le_bytes());
+            assert_eq!(mode[4..8], HEIGHT_1080.to_le_bytes());
+            let mode_1440 = *field::<16>(&mut image, SDR_MODE_1440).unwrap();
+            assert_eq!(mode_1440[..4], WIDTH_1080.to_le_bytes());
+            assert_eq!(mode_1440[4..8], HEIGHT_1080.to_le_bytes());
+            let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
+            assert_eq!(scale, 1.0);
+            let load = *field::<8>(&mut image, UI_VIEWPORT_LOAD).unwrap();
+            let disp = i32::from_le_bytes(load[4..].try_into().unwrap());
+            assert_eq!(UI_VIEWPORT_LOAD.wrapping_add(8).wrapping_add_signed(disp), SDR_MODE);
+            let over = *field::<29>(&mut image, IS_OVER_1080P).unwrap();
+            assert_eq!(over[..3] == [0xb0, 0x01, 0xc3], hd_ui);
+            assert_eq!(same(&over[..], STOCK_IS_OVER_1080P), !hd_ui);
+            for rva in [ASSET_TIER_CMP_1, ASSET_TIER_CMP_2] {
+                let cmp = *field::<6>(&mut image, rva).unwrap();
+                assert_eq!(cmp[2..6] == 720u32.to_le_bytes(), hd_ui);
+                assert_eq!(same(&cmp[..], STOCK_ASSET_TIER_CMP), !hd_ui);
+            }
+            // Patched once, the image is no longer the stock one: refused.
+            assert!(prepare_1080p(&mut image, hd_ui).is_err());
+        }
     }
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`

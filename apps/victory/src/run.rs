@@ -166,10 +166,13 @@ pub fn run(
     let native_1080p = std::env::var("VICTORY_NATIVE_1080P").as_deref() == Ok("1");
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = !native_1080p && (render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"));
+    // `VICTORY_1080P_HD_UI=0`: a 1080p output gets the title's own 1080p interface; unset
+    // or 1 (as before), the one it has at 1440p and 4K (`native_1440p::prepare_output`).
+    let hd_ui_1080p = std::env::var("VICTORY_1080P_HD_UI").as_deref() != Ok("0");
     let images = if native_1080p || native_1440p {
         let (out_w, out_h, tag) = if native_1080p {
             anyhow::ensure!(matches!(console, Console::SeriesX), "1080p output needs the Series X profile");
-            (native_1440p::WIDTH_1080, native_1440p::HEIGHT_1080, "1080p-hd")
+            (native_1440p::WIDTH_1080, native_1440p::HEIGHT_1080, if hd_ui_1080p { "1080p-hd" } else { "1080p" })
         } else {
             anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
             (native_1440p::WIDTH, native_1440p::HEIGHT, "1440p")
@@ -178,12 +181,22 @@ pub fn run(
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
         let patched = if native_1080p {
-            native_1440p::prepare_1080p(&mut prepared)
+            native_1440p::prepare_1080p(&mut prepared, hd_ui_1080p)
         } else {
             native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
         };
         let (w, h) = patched
             .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
+        if native_1080p {
+            println!(
+                "interface      {}",
+                if hd_ui_1080p {
+                    "the game's 1440p/4K tier kept at 1080p (VICTORY_1080P_HD_UI=0: its own 1080p one)"
+                } else {
+                    "the game's own 1080p tier (VICTORY_1080P_HD_UI=0)"
+                }
+            );
+        }
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
@@ -209,14 +222,16 @@ pub fn run(
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
                 println!("display        {out_w}x{out_h} SDR, scene {w}x{h}");
+                // (1080p: `images/native-1080p-hd-sdr` as before, or `native-1080p-sdr`
+                // with the game's own 1080p interface.)
                 let subdir = if native_1080p {
-                    "images/native-1080p-hd-sdr"
+                    format!("images/native-{tag}-sdr")
                 } else if render_1080p {
-                    "images/1080p-to-1440p-sdr"
+                    "images/1080p-to-1440p-sdr".to_owned()
                 } else {
-                    "images/native-1440p-sdr"
+                    "images/native-1440p-sdr".to_owned()
                 };
-                cfg.cache_subdir(subdir)?
+                cfg.cache_subdir(&subdir)?
             }
         }
     } else if let Some(mode) = upscaler {
