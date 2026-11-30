@@ -6982,7 +6982,10 @@ impl<'a> Lower<'a> {
         if let Some(rest) = name.strip_prefix("global_store_") {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
-            let vals = self.vgprs(inst, d, n)?;
+            let mut vals = self.vgprs(inst, d, n)?;
+            if let Operand::Vector { reg, .. } = *d {
+                self.scrub_raw_store(inst, reg, &mut vals);
+            }
             let (h, byte) = self.memory(lo, hi, guard, true);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
@@ -7273,6 +7276,50 @@ impl<'a> Lower<'a> {
 
     fn as_int(&mut self, f: V) -> V {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
+    }
+
+    /// Whether the 32-bit float with bits `x` is a finite number (exponent
+    /// bits not all ones), tested on the bits: no fast-math flag of the
+    /// host's compiler can fold it ([`super::nan_scrub`]).
+    fn finite_bits(&mut self, x: V) -> V {
+        let c = self.cur;
+        let exponent = self.s.m.i32(0x7F80_0000);
+        let e = self.s.m.bin(c, Bin::And, x, exponent);
+        self.s.m.cmp(c, pred::NE, e, exponent)
+    }
+
+    /// The float bits `x`, or +0 where they are no finite number
+    /// ([`super::nan_scrub`]).
+    fn scrub_bits(&mut self, x: V) -> V {
+        let finite = self.finite_bits(x);
+        let zero = self.s.m.i32(0);
+        self.s.m.select(self.cur, finite, x, zero)
+    }
+
+    /// The float `f` whose bits are `x`, or +0 where it is no finite
+    /// number ([`super::nan_scrub`]).
+    fn scrub_float(&mut self, f: V, x: V) -> V {
+        let finite = self.finite_bits(x);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(self.cur, finite, f, zero)
+    }
+
+    /// Under [`super::scrub::UAV`]: the dwords `vals` a raw store writes from
+    /// VGPRs `reg..`, each one a float instruction wrote replaced by +0
+    /// where it is no finite number; the others (integers, as far as the
+    /// translation knows) as they are.
+    fn scrub_raw_store(&mut self, inst: &Inst, reg: u8, vals: &mut [V]) {
+        if super::nan_scrub() & super::scrub::UAV == 0 {
+            return;
+        }
+        for (k, x) in vals.iter_mut().enumerate() {
+            let float = inst
+                .read(Reg::V(reg + k as u8))
+                .is_some_and(|v| self.floats.contains_key(&v));
+            if float {
+                *x = self.scrub_bits(*x);
+            }
+        }
     }
 
     /// The SDWA operand selection of source `k`: a byte or word of the
@@ -19165,6 +19212,12 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            if super::nan_scrub() & super::scrub::UAV != 0 {
+                for f in &mut vals {
+                    let x = self.as_int(*f);
+                    *f = self.scrub_float(*f, x);
+                }
+            }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -20659,6 +20712,11 @@ impl<'a> Lower<'a> {
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                     let mut w = self.as_int(f);
+                    if super::nan_scrub() & super::scrub::UAV != 0 {
+                        // The float a half is; an integer view's value
+                        // (below) as it is.
+                        w = self.scrub_bits(w);
+                    }
                     if let Some((int, signed)) = integer {
                         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
                         let zero_ext = self.s.m.bin(c, Bin::And, x, low);
@@ -20680,11 +20738,16 @@ impl<'a> Lower<'a> {
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                let scrub = !d16 && super::nan_scrub() & super::scrub::UAV != 0;
                 for x in vals {
+                    let x = if scrub { self.scrub_bits(x) } else { x };
                     args.push(self.as_float(x));
                 }
                 (69, "bufferStore.f32")
             } else {
+                if let Some(Operand::Vector { reg, .. }) = *data {
+                    self.scrub_raw_store(inst, reg, &mut vals);
+                }
                 match index {
                     // A raw buffer (stride 1) written by index: the index is the byte.
                     Some(index) if used.is_some_and(|u| u.stride == 1) => {
@@ -21035,6 +21098,33 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // `VICTORY_NAN_SCRUB` (`super::nan_scrub`): what a float output that
+        // is no finite number becomes. None: as it is; Some(None): +0;
+        // Some(Some(finite)): the position, (0, 0, -1, 0) unless `finite`
+        // (all of its float channels are).
+        let scrub = super::nan_scrub();
+        let scrub = if self.s.pixel {
+            (scrub & super::scrub::PS != 0 && matches!(e.target, Target::Color(_)))
+                .then_some(None)
+        } else if scrub & super::scrub::VS == 0 {
+            None
+        } else if e.target == Target::Position(0) {
+            let mut finite = None;
+            for &(id, _, value, half) in &stores {
+                if half.is_some() || elements(self, primitive)[id].comp != 9 {
+                    continue;
+                }
+                let x = self.i32_of(value)?;
+                let f = self.finite_bits(x);
+                finite = Some(match finite {
+                    Some(all) => self.s.m.bin(self.cur, Bin::And, all, f),
+                    None => f,
+                });
+            }
+            finite.map(Some)
+        } else {
+            Some(None)
+        };
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -21050,6 +21140,7 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            let bits = x;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
@@ -21062,6 +21153,16 @@ impl<'a> Lower<'a> {
                     (".f32", f)
                 }
                 _ => (".i32", x),
+            };
+            let x = match scrub {
+                Some(_) if suffix != ".f32" => x,
+                Some(None) => self.scrub_float(x, bits),
+                Some(Some(finite)) => {
+                    let k = [0.0f32, 0.0, -1.0, 0.0][usize::from(col & 3)];
+                    let k = self.s.m.f32(k.to_bits());
+                    self.s.m.select(self.cur, finite, x, k)
+                }
+                None => x,
             };
             let mut args = vec![
                 self.s.m.i32(id as u32),
