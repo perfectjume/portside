@@ -715,10 +715,15 @@ fn start() {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default)
         .clamp(1, 32);
+    // `VICTORY_THIN_FAST=<n>`: how many of them stay on the fast cores (default [`FAST_WORKERS`]).
+    let fast_workers = std::env::var("VICTORY_THIN_FAST")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(FAST_WORKERS);
     WORKERS_STARTED.store(true, Release);
     for i in 0..threads {
         let worker = move || {
-            if i < FAST_WORKERS {
+            if i < fast_workers {
                 crate::cores::keep_many_on_fast_cores("victory-list");
             } else {
                 crate::cores::keep_on_all_cores("victory-list-all");
