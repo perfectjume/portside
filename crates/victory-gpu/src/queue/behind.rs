@@ -2234,11 +2234,12 @@ fn present_gpu_lag() -> Option<u64> {
 
 /// `VICTORY_LINE_CARD_SYNC=1` (F1: CHARACTER GLITCH FIX; off by default): the line sends
 /// nothing of a new frame to the card until the card has run (and landed) everything begun by
-/// the last present the line sent (at most 200 ms); the title itself is not held. With the
-/// title's 174 MB heap used in place (`VICTORY_PORT_CONSTANTS=1`), the skinning passes write
-/// anywhere in it and nothing tells the CPU steps of the next frame's submissions (the title's
-/// buffer copies done on the CPU) to wait for them: when the card is behind, those copies read
-/// the frame before's data, and characters get one-frame dark blocks. Jason's house,
+/// the last present the line sent (at most 200 ms); the title itself is not held. When the card
+/// is behind, some CPU step of ours for the next frame overtakes the frame the card still draws
+/// and characters get one-frame dark blocks. Which step is open: waiting for flights before the
+/// submissions with the title's buffer copies out of in-place memory (`VICTORY_PORT_STEPS_WAIT=1`,
+/// experiments) also clears them, but doing those copies on the card (`VICTORY_PORT_CARD_COPIES`)
+/// did not, and few of them are made while flights are in the air. Jason's house,
 /// 2026-12-01: dark blocks per run 0/0/0 at 24.8/26.1/26.3 fps against 18/10/19 at
 /// 26.3/29.3/30.1 without it (`VICTORY_PRESENT_GPU_SYNC` also clears them, at ~20 fps).
 fn line_card_sync() -> bool {
