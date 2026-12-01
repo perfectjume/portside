@@ -25,6 +25,7 @@
 mod console_insn;
 mod crash;
 pub mod frame_rate;
+pub mod frames_ahead;
 pub mod mnk_ui;
 pub mod prepare;
 pub(crate) mod publish;
