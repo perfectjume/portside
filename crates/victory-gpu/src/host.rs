@@ -14342,7 +14342,20 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     crate::port::copied(dst, src, len);
-                    crate::port::trace_copy(dst, src, len);
+                    if crate::port::copy_trace() {
+                        // Against the flights in the air: their declared shader writes, and
+                        // whether the destination's host copy has shader writes not yet merged.
+                        let pending = crate::shadow::find(dst as u64, len as u64)
+                            .map(|s| (s.writes_pending(), s.writes_pending_in(dst, dst + len), s.in_place()));
+                        crate::port::trace_copy_air(
+                            dst,
+                            src,
+                            len,
+                            touches(air, dst, dst + len),
+                            touches(air, src, src + len),
+                            pending,
+                        );
+                    }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);

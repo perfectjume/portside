@@ -324,6 +324,38 @@ static TRACED_FILLS: AtomicU64 = AtomicU64::new(0);
 /// The last 64 in-place copies' destinations: (start, end, frame).
 static RECENT: Mutex<[(usize, usize, u64); 64]> = Mutex::new([(0, 0, 0); 64]);
 
+pub(crate) fn trace_copy_air(
+    dst: usize,
+    src: usize,
+    len: usize,
+    dst_air: bool,
+    src_air: bool,
+    pending: Option<(bool, bool, bool)>,
+) {
+    if !(touches(src, len) || touches(dst, len)) {
+        return;
+    }
+    let flying = crate::host::flights_in_air();
+    if flying {
+        let n = TRACED_AIR.fetch_add(1, Ordering::Relaxed);
+        if n < 120 || n % 500 == 0 {
+            tracing::info!(
+                n,
+                frame = crate::frame::current(),
+                dst = format_args!("{dst:#x}"),
+                src = format_args!("{src:#x}"),
+                len,
+                dst_in_flights_writes = dst_air,
+                src_in_flights_writes = src_air,
+                dst_copy_pending = ?pending,
+                "port copy trace: a CPU copy while flights are in the air (pending: any, in range, in place)"
+            );
+        }
+    }
+    trace_copy(dst, src, len);
+}
+static TRACED_AIR: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn trace_copy(dst: usize, src: usize, len: usize) {
     if !copy_trace() || !(touches(src, len) || touches(dst, len)) {
         return;
