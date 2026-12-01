@@ -5687,6 +5687,19 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
+/// Whether a list of `runs` copies (stage 1), or copies or fills (stage 2), out of in-place
+/// memory on the CPU at submission ([`crate::port::steps_wait`]).
+fn in_place_reads_on_cpu(runs: &[&HostList], stage: u8) -> bool {
+    runs.iter().any(|list| {
+        list.has_steps(STEP_ANY_COPY)
+            && list.deferred().copies.iter().any(|step| match step {
+                &Step::Copy(_, src, len) => crate::port::reads_in_place(src, len),
+                &Step::Fill(_, src, len, _) => stage >= 2 && crate::port::reads_in_place(src, len),
+                _ => false,
+            })
+    })
+}
+
 fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
@@ -10085,6 +10098,14 @@ impl Host {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
+        }
+        // `VICTORY_PORT_STEPS_WAIT` (experiment): CPU steps reading in-place memory that the
+        // skinning passes of flights in the air may still write wait for them first.
+        if late && flying() && crate::port::steps_wait() > 0 && in_place_reads_on_cpu(runs, crate::port::steps_wait()) {
+            let settling = std::time::Instant::now();
+            self.settle(&mut submitted, WHY_STALE);
+            settled += settling.elapsed();
+            crate::port::steps_waited();
         }
         split.part(1);
         let wm_before_flush = crate::watch::journal_watermark();

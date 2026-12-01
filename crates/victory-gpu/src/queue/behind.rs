@@ -1755,6 +1755,9 @@ impl Work for Job {
     }
 
     fn go(self, forced: bool) {
+        if matches!(self, Job::Run(..) | Job::Joined(..)) {
+            line_card_sync_wait();
+        }
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
@@ -2227,6 +2230,53 @@ fn present_gpu_lag() -> Option<u64> {
         tracing::info!(?lag, "presents wait for the card (VICTORY_PRESENT_GPU_LAG)");
         lag
     })
+}
+
+/// `VICTORY_LINE_CARD_SYNC=1` (experiment): the line sends nothing of a new frame to the card
+/// until the card has run everything begun by the last present the line sent (at most 200 ms).
+/// The title itself is not held. Tells apart memory the layer changes for the next frame
+/// (uploads, copies, mirrors) from memory the title writes itself while the card runs a frame.
+fn line_card_sync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_LINE_CARD_SYNC").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("the line sends a new frame once the card has run the last (VICTORY_LINE_CARD_SYNC=1)");
+        }
+        on
+    })
+}
+
+/// The last present the line waited behind, and how often the wait ran out (200 ms).
+static LINE_SYNCED: AtomicU64 = AtomicU64::new(0);
+static LINE_SYNC_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+fn line_card_sync_wait() {
+    if !line_card_sync() {
+        return;
+    }
+    let sent = PRESENTS_SENT.load(Acquire);
+    if sent == 0 || LINE_SYNCED.load(Relaxed) >= sent {
+        return;
+    }
+    let mark = PRESENT_MARKS[(sent % 64) as usize].load(Acquire);
+    let began = Instant::now();
+    let _waiting = crate::timeline::span("the line waits for the card before a new frame");
+    loop {
+        let (_, finished) = crate::host::submissions();
+        if finished >= mark {
+            break;
+        }
+        if began.elapsed() > Duration::from_millis(200) {
+            let n = LINE_SYNC_TIMEOUTS.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(n, mark, finished, "VICTORY_LINE_CARD_SYNC: the card did not finish in 200 ms");
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    LINE_SYNCED.store(sent, Relaxed);
 }
 
 /// Presents the title made, and presents our line has sent (with the newest submission begun

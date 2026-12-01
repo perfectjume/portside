@@ -261,6 +261,36 @@ pub(crate) fn forget(at: usize, len: usize) {
     bounds(&regions);
 }
 
+/// `VICTORY_PORT_STEPS_WAIT` (experiment, off): `1` a submission whose title buffer copies
+/// read in-place memory on the CPU waits for the flights in the air first (the skinning
+/// passes write anywhere in the 174 MB heap, and nothing in place tells what), `2` its
+/// constant fills out of in-place memory too.
+pub(crate) fn steps_wait() -> u8 {
+    static STAGE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *STAGE.get_or_init(|| {
+        let stage = match std::env::var("VICTORY_PORT_STEPS_WAIT").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if stage > 0 {
+            tracing::info!(stage, "CPU steps reading in-place memory wait for the flights in the air (VICTORY_PORT_STEPS_WAIT)");
+        }
+        stage
+    })
+}
+
+/// A submission waited for flights because of [`steps_wait`] (counted on the frame line).
+pub(crate) fn steps_waited() {
+    STEPS_WAITED.fetch_add(1, Ordering::Relaxed);
+}
+static STEPS_WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a CPU step reading `[at, at + len)` reads in-place memory.
+pub(crate) fn reads_in_place(at: usize, len: usize) -> bool {
+    touches(at, len)
+}
+
 /// Whether `[at, at + len)` touches ported memory (a quick look).
 fn touches(at: usize, len: usize) -> bool {
     let hi = BOUNDS[1].load(Ordering::Relaxed);
@@ -294,8 +324,8 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
-         touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
-         forgotten (other pages mapped there)",
+         touching them ({:.1} KB), {:.2} submissions waited for flights (PORT_STEPS_WAIT); since the start refused: {} not one stretch of a section, \
+         {} not committed, {} by the host, {} no buffer; {} regions forgotten (other pages mapped there)",
         s[0],
         s[1] >> 20,
         s[2],
@@ -303,6 +333,7 @@ pub(crate) fn log(frames: f64) {
         per[1] / 1024.0,
         per[2],
         per[3] / 1024.0,
+        STEPS_WAITED.swap(0, Ordering::Relaxed) as f64 / frames,
         s[3],
         s[4],
         s[5],
