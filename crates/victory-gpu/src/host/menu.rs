@@ -113,11 +113,12 @@ fn shown_binding(value: &str) -> String {
 
 /// The setting that turns MFG Unlocker on, and what is said of it while it is picked.
 const MFG: &str = "VICTORY_MFG_UNLOCKER";
-/// The character glitch fix (`VICTORY_PRESENT_GPU_SYNC`).
+/// The character glitch fix (`VICTORY_LINE_CARD_SYNC`, `crate::queue::behind`).
+const GLITCH_FIX: &str = "VICTORY_LINE_CARD_SYNC";
 const ABOUT_GLITCH_FIX: [&str; 3] = [
-    "EACH FRAME WAITS FOR THE GRAPHICS CARD TO FINISH IT:",
-    "NO ONE-FRAME DARK BLOCKS OR STRETCHED PARTS ON PEOPLE.",
-    "ABOUT A THIRD SLOWER. APPLIES AT THE NEXT START.",
+    "A FRAME GOES TO THE CARD ONCE IT HAS FINISHED THE LAST:",
+    "NO ONE-FRAME DARK BLOCKS ON PEOPLE WHEN THE FPS DROPS.",
+    "ABOUT 10 PERCENT SLOWER. APPLIES AT THE NEXT START.",
 ];
 const ABOUT_MFG: [&str; 3] = [
     "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS.",
@@ -248,8 +249,8 @@ const ITEMS: &[Item] = &[
     // and both start it on, so nobody keeps it off from before by accident (2026-11-27).
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_LEAVE_OUT", label: "HEAT HAZE AND DECAL DEFRAG", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
-    // Each frame waits for the card to finish it: no characters' one-frame dark blocks, about a third slower.
-    Item { var: "VICTORY_PRESENT_GPU_SYNC", label: "CHARACTER GLITCH FIX (SLOWER)", values: UNSET_ON, live: false },
+    // A frame goes to the card once it has run the last: no characters' one-frame dark blocks, ~10% slower.
+    Item { var: GLITCH_FIX, label: "CHARACTER GLITCH FIX", values: UNSET_ON, live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
     Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
@@ -801,7 +802,7 @@ impl Menu {
             ABOUT_IMPORT
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
             ABOUT_MFG
-        } else if ITEMS.get(self.at).is_some_and(|i| i.var == "VICTORY_PRESENT_GPU_SYNC") {
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == GLITCH_FIX) {
             ABOUT_GLITCH_FIX
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
             ABOUT_S_RES
@@ -2173,7 +2174,7 @@ mod tests {
                     assert_eq!(about, ABOUT_MFG);
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
                     assert_eq!(about, ABOUT_S_RES);
-                } else if at < ITEMS.len() && ITEMS[at].var == "VICTORY_PRESENT_GPU_SYNC" {
+                } else if at < ITEMS.len() && ITEMS[at].var == GLITCH_FIX {
                     assert_eq!(about, ABOUT_GLITCH_FIX);
                 } else {
                     assert!(about.iter().all(String::is_empty), "{about:?}");
@@ -2185,7 +2186,7 @@ mod tests {
         assert_eq!(ACTIONS[EXPORT], "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)");
         assert_eq!(ACTIONS[IMPORT], "IMPORT SAVE (PICK FROM SAVES)");
         let pick = [PICK_TITLE, PICK_HELP, PICK_NONE, PICK_BACK, CONFIRM_IMPORT, "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"];
-        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&pick) {
+        for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_GLITCH_FIX).chain(&pick) {
             assert!(line.len() <= COLUMNS as usize, "{line}");
             assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }

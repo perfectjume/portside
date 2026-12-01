@@ -1755,6 +1755,9 @@ impl Work for Job {
     }
 
     fn go(self, forced: bool) {
+        if matches!(self, Job::Run(..) | Job::Joined(..)) {
+            line_card_sync_wait();
+        }
         let began = Instant::now();
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
@@ -2227,6 +2230,58 @@ fn present_gpu_lag() -> Option<u64> {
         tracing::info!(?lag, "presents wait for the card (VICTORY_PRESENT_GPU_LAG)");
         lag
     })
+}
+
+/// `VICTORY_LINE_CARD_SYNC=1` (F1: CHARACTER GLITCH FIX; off by default): the line sends
+/// nothing of a new frame to the card until the card has run (and landed) everything begun by
+/// the last present the line sent (at most 200 ms); the title itself is not held. With the
+/// title's 174 MB heap used in place (`VICTORY_PORT_CONSTANTS=1`), the skinning passes write
+/// anywhere in it and nothing tells the CPU steps of the next frame's submissions (the title's
+/// buffer copies done on the CPU) to wait for them: when the card is behind, those copies read
+/// the frame before's data, and characters get one-frame dark blocks. Jason's house,
+/// 2026-12-01: dark blocks per run 0/0/0 at 24.8/26.1/26.3 fps against 18/10/19 at
+/// 26.3/29.3/30.1 without it (`VICTORY_PRESENT_GPU_SYNC` also clears them, at ~20 fps).
+fn line_card_sync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_LINE_CARD_SYNC").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("the line sends a new frame once the card has run the last (VICTORY_LINE_CARD_SYNC=1)");
+        }
+        on
+    })
+}
+
+/// The last present the line waited behind, and how often the wait ran out (200 ms).
+static LINE_SYNCED: AtomicU64 = AtomicU64::new(0);
+static LINE_SYNC_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+fn line_card_sync_wait() {
+    if !line_card_sync() {
+        return;
+    }
+    let sent = PRESENTS_SENT.load(Acquire);
+    if sent == 0 || LINE_SYNCED.load(Relaxed) >= sent {
+        return;
+    }
+    let mark = PRESENT_MARKS[(sent % 64) as usize].load(Acquire);
+    let began = Instant::now();
+    let _waiting = crate::timeline::span("the line waits for the card before a new frame");
+    loop {
+        let (_, finished) = crate::host::submissions();
+        if finished >= mark {
+            break;
+        }
+        if began.elapsed() > Duration::from_millis(200) {
+            let n = LINE_SYNC_TIMEOUTS.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(n, mark, finished, "VICTORY_LINE_CARD_SYNC: the card did not finish in 200 ms");
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    LINE_SYNCED.store(sent, Relaxed);
 }
 
 /// Presents the title made, and presents our line has sent (with the newest submission begun
