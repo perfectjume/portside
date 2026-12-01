@@ -448,8 +448,9 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 
 /// The most groups in x that an indirect dispatch runs as the title asks:
 /// 65,535 is the most D3D12 names for a dispatch, 2^20 ([`SOURCE`]'s GROUPS)
-/// what is bounded here anyway (`VICTORY_INDIRECT_WIDE=0`: 65,535; a record
-/// that asks for more still runs 65,535).
+/// what is bounded here anyway (`VICTORY_INDIRECT_WIDE=0`: 65,535 on every
+/// card; `=1`: 2^20 on AMD and NVIDIA cards; a record that asks for more
+/// still runs 65,535).
 ///
 /// The title's tile lists are dispatches of one group per tile, and two of
 /// them are classes of the picture's 8x4 tiles, 115,200 in all at
@@ -458,40 +459,59 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// its last 1,905 tiles, the lowest of the picture. The console runs what it
 /// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
 /// dispatch packets and group numbers are the same; D3D12 does not look at
-/// indirect counts. So does an NVIDIA card ([`wide_card`]): on an RTX 4080
-/// (driver 617.42) every group of 65,536 to 2^20 in x, and of 100,000 x 2,
-/// ran once under its own number (`any_card_runs_wide_indirect_dispatches`,
-/// 1 Dec 2026). Held at 65,535 there, the first list lost the lowest tiles
-/// of the picture with ray tracing on: a band of stale light over the lower
-/// screen. Other cards stay at 65,535.
-fn widest(wide: bool) -> u32 {
-    let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if wide && on { 1 << 20 } else { 65_535 }
+/// indirect counts. So does an NVIDIA card: on an RTX 4080 (driver 617.42)
+/// every group of 65,536 to 2^20 in x, and of 100,000 x 2, ran once under
+/// its own number (`any_card_runs_wide_indirect_dispatches`, 1 Dec 2026).
+/// Held at 65,535 there with ray tracing on (`VICTORY_BVH_BUILDER=1`), the
+/// first list (CS_FinalGather_0_1_1_0) lost the lowest tiles of the picture:
+/// a blocky band of stale light over the lower screen, gone with 2^20.
+///
+/// On NVIDIA cards without ray tracing it stays 65,535 for now: there the
+/// lower-house gate (1 Dec, twice) saw more one-frame changes in the lower
+/// third with 2^20, though its walks ended in other views, and that is not
+/// settled. Other cards stay at 65,535.
+fn widest(amd: bool, nvidia: bool) -> u32 {
+    let asked = std::env::var("VICTORY_INDIRECT_WIDE").ok();
+    let rays = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+    widest_of(amd, nvidia, asked.as_deref(), rays)
 }
 
-/// Whether `device`'s card runs indirect dispatches of more than 65,535
-/// groups in x as asked ([`widest`]): AMD's and NVIDIA's.
-pub(crate) fn wide_card(device: &ID3D12Device) -> bool {
+/// [`widest`] of a card (`amd`, `nvidia`), `VICTORY_INDIRECT_WIDE` and
+/// whether ray tracing is asked for.
+fn widest_of(amd: bool, nvidia: bool, asked: Option<&str>, rays: bool) -> u32 {
+    let wide = match asked.map(str::trim) {
+        Some("0") => false,
+        Some("1") => amd || nvidia,
+        _ => amd || (nvidia && rays),
+    };
+    if wide { 1 << 20 } else { 65_535 }
+}
+
+/// Whether `device`'s card is AMD's, and whether it is NVIDIA's.
+fn vendors(device: &ID3D12Device) -> (bool, bool) {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
-    unsafe {
+    let vendor = unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| matches!(d.VendorId, 0x1002 | 0x10de))
-    }
+            .map_or(0, |d| d.VendorId)
+    };
+    (vendor == 0x1002, vendor == 0x10de)
+}
+
+/// [`widest`] for `device`'s card, said once.
+fn widest_for(device: &ID3D12Device) -> u32 {
+    let (amd, nvidia) = vendors(device);
+    let widest = widest(amd, nvidia);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(widest, amd, nvidia, "indirect dispatches run up to this many groups in x"));
+    widest
 }
 
 /// Whether `device` is an AMD card's.
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
-    // SAFETY: plain queries.
-    unsafe {
-        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
-            .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
-    }
+    vendors(device).0
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
@@ -505,7 +525,7 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_card(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest_for(device), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -3631,6 +3651,28 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         sig.unwrap()
     }
 
+    /// Who runs indirect dispatches wider than 65,535 groups ([`widest`]):
+    /// AMD cards always, NVIDIA cards with ray tracing asked for, every one
+    /// of them told so, none told not to, other cards never.
+    #[test]
+    fn widest_by_card_and_switches() {
+        const WIDE: u32 = 1 << 20;
+        const CUT: u32 = 65_535;
+        for (amd, nvidia, asked, rays, want) in [
+            (true, false, None, false, WIDE),
+            (true, false, Some("0"), true, CUT),
+            (false, true, None, false, CUT),
+            (false, true, None, true, WIDE),
+            (false, true, Some("1"), false, WIDE),
+            (false, true, Some(" 0 "), true, CUT),
+            (false, true, Some("2"), false, CUT),
+            (false, false, Some("1"), true, CUT),
+            (false, false, None, true, CUT),
+        ] {
+            assert_eq!(widest_of(amd, nvidia, asked, rays), want, "{amd} {nvidia} {asked:?} {rays}");
+        }
+    }
+
     /// Builds a `[u64; batch::SOURCES]` ID array initialized with `first` and zero-padded.
     fn batch_ids(first: &[u64]) -> [u64; batch::SOURCES] {
         let mut out = [0u64; batch::SOURCES];
@@ -3639,7 +3681,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         out
     }
 
-    /// An AMD or NVIDIA card runs every group of an indirect dispatch of
+    /// An AMD card (or an NVIDIA card with ray tracing on or
+    /// `VICTORY_INDIRECT_WIDE=1`) runs every group of an indirect dispatch of
     /// more than 65,535, each under its own number: the title's tile lists
     /// ([`widest`]), clamped one by one and in a batch. Others are not asked.
     #[test]
@@ -3660,7 +3703,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut gpu) = WarpHarness::on(false) else {
             return;
         };
-        if !wide_card(&gpu.device) || widest(true) == 65_535 {
+        if widest_for(&gpu.device) == 65_535 {
             return;
         }
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
