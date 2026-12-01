@@ -79,6 +79,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // for 1-2 frames, 13-16 per 1000 frames at the cell window, 1-4 on (mostly hair moving, not
     // glitches). Costs about 4 fps there (42.4 -> 38.0, 2026-11-30); the launcher sets it too.
     ("VICTORY_PORT_CONSTANTS", "1"),
+    // At a 1080p output the title draws its HUD, menus and prompts on its own 2560x1440 plane, which
+    // the layer's compositor scales to the picture, as the console's display does. Without it they
+    // kept their 1440p pixel size at 1080p (a third too big). Acts only at 1080p
+    // (`native_1440p::prepare_ui_plane`); title, HUD, pause menu and Settings checked against 1440p
+    // captures, 2026-12-01.
+    ("VICTORY_1080P_UI_PLANE", "1"),
     // Write-watch & guard machinery: unlocked write faults avoid GUARDS mutex convoy,
     // and 256 KiB ahead-gap avoids walking clean kernel PTEs between sparse allocations.
     ("VICTORY_FAULT_UNLOCKED", "1"),
@@ -1360,6 +1366,8 @@ mod tests {
         // characters' meshes stretch for 1-2 frames (13-16 per 1000 frames at the cell window,
         // 2026-11-30). Turning it off for fps needs the glitch test (fps-work\gate.ps1) to pass first.
         assert_eq!(get(&s, "VICTORY_PORT_CONSTANTS"), Some("1"), "PORT_CONSTANTS=0 brings back the character glitches");
+        // Without the UI plane the 1080p interface keeps its 1440p pixel size (too big).
+        assert_eq!(get(&s, "VICTORY_1080P_UI_PLANE"), Some("1"), "the 1080p interface needs its own 1440p plane");
 
         let mut o = options();
         o.more = vec!["VICTORY_FAULT_UNLOCKED=0".to_owned(), "VICTORY_PASSES_HOT=350".to_owned()];
