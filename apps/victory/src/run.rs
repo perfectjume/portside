@@ -439,6 +439,15 @@ pub fn run(
         let done = unsafe { victory_loader::frames_ahead::apply(image.base(), size) };
         println!("frames ahead   the title's limit of frames in flight: 2 ({done:?})");
     }
+    // The title's fence wait sleeps on the fence's value instead of spinning
+    // (`VICTORY_TITLE_FENCE_SLEEP=1`, off without it).
+    #[cfg(windows)]
+    if execute && victory_loader::fence_spin::asked() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let done = unsafe { victory_loader::fence_spin::apply(image.base(), size) };
+        println!("fence wait     the title sleeps on the fence's value ({done:?})");
+    }
     // Native Scaleform in-game KBM button prompts (`VICTORY_MNK_UI`): auto-on
     // when `VICTORY_MNK=1` (unless `VICTORY_MNK_UI=0`), or forced via
     // `VICTORY_MNK_UI=1` / `VICTORY_MNK_UI_TRACE=1`.

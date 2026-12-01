@@ -25,16 +25,19 @@
 //! are outstanding, and the closing `mov edi, esi` (the waited count set to the put count, which
 //! only holds for a limit of one) becomes a no-op, so the waited count is the one the loop kept.
 //! The flush's two calls still wait for every token. The function's bytes are compared first (length
-//! and BLAKE3 hash; no bytes of the title are kept here), and the image is left alone if they differ.
+//! and BLAKE3 hash, past its TLS load; no bytes of the title are kept here), and the image is left alone if they differ.
 //!
 //! What may go wrong: per-frame data the title keeps in two halves by frame parity (some does:
 //! `frame & 1` at a few places) is written for frame `n + 1` while the card may still run frame
 //! `n - 1`. Memory the card reads in place is where that would show.
 
-/// The limiter's offset in the image, its length, and the BLAKE3 hash (hex) of its bytes.
+/// The limiter's offset in the image and its length; the BLAKE3 hash (hex) of its bytes from
+/// `HASHED_FROM` on (before that lies its load of the thread's TLS array, which the loader turns into
+/// a call of its own: `tls.rs`).
 pub const LIMITER: usize = 0x247_4740;
 pub const LIMITER_LEN: usize = 0x129;
-pub const LIMITER_HASH: &str = "bb8242dee7533ba7b0d446387e8c78eb83dbe0df17fc95b9e10c81d2fe364016";
+pub const HASHED_FROM: usize = 0x17;
+pub const LIMITER_HASH: &str = "26e610d6c77119cdf1f2b7e49619ad9549d73826d08fd60a86260ee1485985be";
 
 /// Places in the limiter (offsets from its start) and what they hold.
 /// `lea rbx, [rip + ring]`: the ring's address (the displacement is the last four bytes).
@@ -125,7 +128,7 @@ pub unsafe fn apply(base: usize, size: usize) -> Patched {
         let at = base + LIMITER;
         // SAFETY: inside the mapped image (checked above).
         let code = unsafe { std::slice::from_raw_parts(at as *const u8, LIMITER_LEN) };
-        if blake3::hash(code).to_hex().as_str() != LIMITER_HASH {
+        if blake3::hash(&code[HASHED_FROM..]).to_hex().as_str() != LIMITER_HASH {
             return Patched::Differs;
         }
         let lea_end = at + LEA_RING + 7;
