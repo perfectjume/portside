@@ -176,6 +176,23 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
         return Some("shades ray-tracing hits without BVH, left out");
     }
+    // The reflections' ray hits are shaded (`CS_Primary_Shade`, then `CS_Primary_ShadeCopy` into the
+    // reflections' tiles) from a G-buffer that only the ray-tracing passes left out without BVH fill.
+    // Run anyway, they shade whatever that memory held: after a load, the loading screen's picture,
+    // which then showed in screen tiles fixed on the screen (white blocky patches with the deck and
+    // railing in them over floors and Jason's back, lower part of Jason's house, 2026-12-01: in every
+    // captured frame of run dump2, in none with these two left out, run noshade). Left out, those
+    // tiles keep what the reflections' miss stand-in put there (`crate::ambient`).
+    // `VICTORY_PRIMARY_SHADE=1`: run them.
+    static SKIP_PRIMARY_SHADE: OnceLock<bool> = OnceLock::new();
+    let skip_shade =
+        *SKIP_PRIMARY_SHADE.get_or_init(|| std::env::var_os("VICTORY_PRIMARY_SHADE").is_none_or(|v| v != "1"));
+    if skip_rt
+        && skip_shade
+        && (named(shaders, b"CS_Primary_Shade_") || named(shaders, b"CS_Primary_ShadeCopy_"))
+    {
+        return Some("shades reflection hits from a G-buffer nothing fills without BVH, left out");
+    }
     if skip_bvh_prep() && is_bvh_prep(shaders) {
         return Some("prepares or updates BVH without BVH builder, left out");
     }
