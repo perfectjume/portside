@@ -558,18 +558,65 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
+///
+/// With [`sweep_idle_on`] the submitting thread does it while its line
+/// stands empty instead ([`sweep_idle`]), and here only when that has not
+/// happened for [`SWEEP_LATE_MS`]: done here, the card waits behind it (a
+/// recording at Jason's house: 3 and 24 ms once a second, the card idle).
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    sweep_after(if sweep_idle_on() { SWEEP_LATE_MS } else { SWEEP_EVERY_MS });
+}
+
+/// How often the sweep runs.
+const SWEEP_EVERY_MS: u64 = 1000;
+/// With [`sweep_idle_on`]: how late a sweep may be before a submission
+/// does it after all (a line that never stands empty).
+const SWEEP_LATE_MS: u64 = 3000;
+/// When the last sweep began (ms, [`now_ms`]).
+static SWEPT_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn sweep_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_SWEEP_IDLE=1`: the sweep waits for the submitting thread's line
+/// to stand empty ([`sweep_idle`]); unset or anything else: at the start of
+/// a submission's preparing, as before.
+pub(crate) fn sweep_idle_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SWEEP_IDLE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("the once-a-second sweep waits for the submitting thread to stand idle (VICTORY_SWEEP_IDLE=1)");
+        }
+        on
+    })
+}
+
+/// Whether a sweep is due while the line stands empty.
+pub(crate) fn sweep_due_idle() -> bool {
+    sweep_idle_on() && sweep_on() && now_ms() >= SWEPT_AT.load(Ordering::Relaxed) + SWEEP_EVERY_MS
+}
+
+/// The sweep, by the submitting thread while its line stands empty (the
+/// same thread as [`sweep`]'s, between submissions instead of inside one).
+pub(crate) fn sweep_idle() {
+    let _swept = crate::timeline::span("the line: the sweep, while idle");
+    sweep_after(SWEEP_EVERY_MS);
+}
+
+/// The sweep, if the last began `every` ms ago or longer.
+fn sweep_after(every: u64) {
+    if !sweep_on() {
         return;
     }
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
+    let last = SWEPT_AT.load(Ordering::Relaxed);
+    if now < last + every
+        || SWEPT_AT
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {

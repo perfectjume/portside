@@ -172,6 +172,14 @@ pub(super) trait Work: Send {
     /// done on our thread between entries (never during one): it ends soon
     /// after `stop` says that something came.
     fn idle(_stop: &dyn Fn() -> bool) {}
+    /// Whether housekeeping of ours is due that may as well wait for the line
+    /// to stand empty ([`Work::chores`]).
+    fn chores_due() -> bool {
+        false
+    }
+    /// That housekeeping, done on our thread while the line stands empty
+    /// (between entries, never during one).
+    fn chores() {}
 }
 
 /// While nothing in the line is free to run: when [`Work::idle`] was last
@@ -538,6 +546,14 @@ impl<W: Work> Lane<W> {
                     if state.items.is_empty() {
                         poll_step = 0;
                         extern_spin_until = None;
+                        // Nothing to prepare: housekeeping that would otherwise
+                        // hold up a submission (the card idle behind it) first.
+                        if W::chores_due() {
+                            drop(state);
+                            W::chores();
+                            state = self.lock();
+                            continue;
+                        }
                         // Nothing to prepare: work ahead, until something comes.
                         if ahead.due() {
                             drop(state);
@@ -1591,6 +1607,15 @@ impl Work for Job {
     /// `VICTORY_SUBMIT_EARLY` (`crate::watch::idle_every`, where it is read).
     fn idle_every() -> Option<Duration> {
         crate::watch::idle_every()
+    }
+
+    /// The once-a-second sweep (`VICTORY_SWEEP_IDLE`, `crate::host::sweep_idle`).
+    fn chores_due() -> bool {
+        crate::host::sweep_due_idle()
+    }
+
+    fn chores() {
+        crate::host::sweep_idle();
     }
 
     /// The write watch asked ahead: what the title wrote since the
