@@ -923,6 +923,7 @@ fn scan_runs(
     collect_writes: bool,
     copies: &Copies,
     in_place_reads: &[(usize, usize)],
+    port_air: bool,
 ) -> RunsScan {
     let wanted = STEP_COPY
         | STEP_FILL
@@ -967,7 +968,9 @@ fn scan_runs(
             }
             match step {
                 &Step::Copy(dst, src, len) => {
-                    let asked = copy_blocked(written, dst, src, len).is_some();
+                    // (With `port_air`: a copy out of in-place memory is read behind the flights.)
+                    let asked = copy_blocked(written, dst, src, len).is_some()
+                        || (port_air && crate::port::reads_in_place(src, len));
                     blocked |= asked;
                     does.push(Does::Copy { dst, src, len, asked });
                     steps.push((list_idx, i));
@@ -1087,7 +1090,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     if written.is_empty() {
         return None;
     }
-    let scan = scan_runs(&written, runs, false, false, &Copies::default(), &[]);
+    let scan = scan_runs(&written, runs, false, false, &Copies::default(), &[], false);
     if !scan.blocked {
         return None;
     }
@@ -1562,19 +1565,23 @@ impl Host {
         if !blocking && !runs.iter().any(|l| l.has_steps(COPIED_READ_STEPS | WAR_STEPS)) {
             return Outcome::Unblocked;
         }
-        let (written, copies, in_place_reads) = {
+        // `VICTORY_PORT_CARD_COPIES`: the title's buffer copies out of in-place memory, which the
+        // skinning passes of flights in the air may still write ([`crate::port::card_copies`]).
+        let port_wanted = crate::port::card_copies() && super::in_place_reads_on_cpu(runs, 1);
+        let (written, copies, in_place_reads, port_air) = {
             let line = line();
-            if line.written.is_empty() && line.in_place_reads.is_empty() {
+            let port_air = port_wanted && (line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_))));
+            if line.written.is_empty() && line.in_place_reads.is_empty() && !port_air {
                 return Outcome::Unblocked;
             }
             // (The ranges shared, not copied; the copies sorted outside the
             // lock.)
-            (line.written.clone(), copied_spans(&line, runs), line.in_place_reads.clone())
+            (line.written.clone(), copied_spans(&line, runs), line.in_place_reads.clone(), port_air)
         };
         let copies = Copies::new(copies);
         // Without a step it can find blocked by flights the scan finds
         // nothing.
-        if written.is_empty() || !blocking {
+        if (written.is_empty() && !port_air) || !blocking {
             return if copied_read(&copies, runs) || war_blocked(&in_place_reads, runs) {
                 Outcome::Refused
             } else {
@@ -1582,7 +1589,7 @@ impl Host {
             };
         }
         let allow_direct = !crate::picked::on() && !two_queues::on();
-        let scan = scan_runs(&written, runs, true, allow_direct, &copies, &in_place_reads);
+        let scan = scan_runs(&written, runs, true, allow_direct, &copies, &in_place_reads, port_air);
         if !scan.blocked {
             return if scan.copied_read || scan.war_blocked {
                 Outcome::Refused
@@ -2697,8 +2704,8 @@ mod tests {
                         .collect(),
                 );
                 for collect_writes in [false, true] {
-                    let once = scan_runs(&written, &runs, true, collect_writes, &copies, &in_place_reads);
-                    let alone = scan_runs(&written, &runs, true, collect_writes, &Copies::default(), &[]);
+                    let once = scan_runs(&written, &runs, true, collect_writes, &copies, &in_place_reads, false);
+                    let alone = scan_runs(&written, &runs, true, collect_writes, &Copies::default(), &[], false);
                     assert_eq!(once.copied_read, copied_read(&copies, &runs));
                     assert_eq!(once.war_blocked, war_blocked(&in_place_reads, &runs));
                     assert!(!alone.copied_read && !alone.war_blocked);

@@ -280,6 +280,30 @@ pub(crate) fn steps_wait() -> u8 {
     })
 }
 
+/// `VICTORY_PORT_CARD_COPIES=1` (off by default): while flights are in the air, the title's
+/// buffer copies out of in-place memory are done on the card by the submission's card steps
+/// (`host::card_steps`), in the queue's order behind the skinning passes that write that memory,
+/// instead of on the CPU at submission, where they read the frame before's bytes (characters'
+/// one-frame dark blocks). A submission whose steps the card does not take waits for the
+/// flights first ([`card_copies_counted`]).
+pub(crate) fn card_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on() && std::env::var_os("VICTORY_PORT_CARD_COPIES").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("the title's buffer copies out of in-place memory go to the card behind flights (VICTORY_PORT_CARD_COPIES=1)");
+        }
+        on
+    })
+}
+
+/// Submissions with card steps taken (0) and ones that waited for flights because the card did
+/// not take their in-place copies (1), with [`card_copies`] on (counted on the frame line).
+pub(crate) fn card_copies_counted(kind: usize) {
+    CARD_COPIES[kind].fetch_add(1, Ordering::Relaxed);
+}
+static CARD_COPIES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 /// A submission waited for flights because of [`steps_wait`] (counted on the frame line).
 pub(crate) fn steps_waited() {
     STEPS_WAITED.fetch_add(1, Ordering::Relaxed);
@@ -387,7 +411,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
-         touching them ({:.1} KB), {:.2} submissions waited for flights (PORT_STEPS_WAIT); since the start refused: {} not one stretch of a section, \
+         touching them ({:.1} KB), {:.2} submissions waited for flights (PORT_STEPS_WAIT), {:.2} with steps on the card and {:.2} waited (PORT_CARD_COPIES); since the start refused: {} not one stretch of a section, \
          {} not committed, {} by the host, {} no buffer; {} regions forgotten (other pages mapped there)",
         s[0],
         s[1] >> 20,
@@ -397,6 +421,8 @@ pub(crate) fn log(frames: f64) {
         per[2],
         per[3] / 1024.0,
         STEPS_WAITED.swap(0, Ordering::Relaxed) as f64 / frames,
+        CARD_COPIES[0].swap(0, Ordering::Relaxed) as f64 / frames,
+        CARD_COPIES[1].swap(0, Ordering::Relaxed) as f64 / frames,
         s[3],
         s[4],
         s[5],

@@ -9965,7 +9965,12 @@ impl Host {
         };
         let card_refused = matches!(card_outcome, card_steps::Outcome::Refused);
         let own = match card_outcome {
-            card_steps::Outcome::Taken(taken) => Some(taken),
+            card_steps::Outcome::Taken(taken) => {
+                if crate::port::card_copies() {
+                    crate::port::card_copies_counted(0);
+                }
+                Some(taken)
+            }
             card_steps::Outcome::Unblocked | card_steps::Outcome::Refused => None,
         };
         ahead.part(12);
@@ -9973,6 +9978,15 @@ impl Host {
         let mut waited_for_flights = false;
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
+        } else if card_refused
+            && crate::port::card_copies()
+            && flying()
+            && in_place_reads_on_cpu(runs, 1)
+        {
+            // The card did not take the copies out of in-place memory: they wait for the flights.
+            waited_for_flights = true;
+            crate::port::card_copies_counted(1);
+            self.settle(&mut submitted, WHY_READ);
         } else if card_refused
             && let Some(why) = late_blocked(runs)
         {
