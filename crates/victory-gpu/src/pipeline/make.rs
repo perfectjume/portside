@@ -42,6 +42,8 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    /// Logged once that it has no host pipeline ([`tell_none`]).
+    told: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
@@ -257,6 +259,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            told: AtomicBool::new(false),
         }
     }
 
@@ -390,7 +393,64 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get()?;
+    if made.is_none() && !p.told.swap(true, Ordering::Relaxed) {
+        tell_none(p);
+    }
+    made.as_ref()
+}
+
+/// Logs, once a pipeline, that it was made and has no host pipeline (not left out on purpose,
+/// not still being made): every draw and dispatch of it is dropped. Which of its shaders do not
+/// translate, and the program names its shaders' containers hold, say which pass is missing
+/// (1 Dec: ~290 dispatches a frame were dropped so, beside the ray-tracing ones left out).
+fn tell_none(p: &Pending) {
+    #[cfg(windows)]
+    let failed: Vec<String> = p
+        .shaders
+        .iter()
+        .filter(|s| matches!(s.translated.get(), Some(None)))
+        .map(|s| format!("{} {}", s.stage, s.hash))
+        .collect();
+    #[cfg(not(windows))]
+    let failed: Vec<String> = Vec::new();
+    tracing::warn!(
+        shaders = %hashes(p),
+        names = %program_names(&p.shaders),
+        why = %if failed.is_empty() { "the host refused it".to_owned() } else { format!("does not translate: {}", failed.join(" + ")) },
+        "a pipeline has no host pipeline: its draws and dispatches are dropped"
+    );
+}
+
+/// The program names (`CS_...`, `PS_...`, ...) in the shaders' containers, each once.
+fn program_names(shaders: &[Arc<Shader>]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for s in shaders {
+        let c = &s.container;
+        let mut i = 0;
+        while i + 3 < c.len() {
+            let starts = matches!(c[i], b'A' | b'C' | b'D' | b'G' | b'H' | b'M' | b'P' | b'V')
+                && c[i + 1] == b'S'
+                && c[i + 2] == b'_'
+                && (i == 0 || !(c[i - 1].is_ascii_alphanumeric() || c[i - 1] == b'_'));
+            if !starts {
+                i += 1;
+                continue;
+            }
+            let end = c[i..]
+                .iter()
+                .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                .map_or(c.len(), |n| i + n);
+            if end - i > 4 {
+                let name = String::from_utf8_lossy(&c[i..end]).into_owned();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            i = end;
+        }
+    }
+    if names.is_empty() { "(none in the containers)".to_owned() } else { names.join(",") }
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker

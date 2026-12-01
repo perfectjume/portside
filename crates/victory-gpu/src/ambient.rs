@@ -191,6 +191,22 @@ fn air() -> f32 {
     })
 }
 
+/// How bright the title's own light may stay over the estimate, as a multiple of it
+/// (`VICTORY_AMBIENT_MOST=<multiple>`, 4 when unset): the sky's light outdoors is kept up to
+/// that, and so are the blocks of other memory the probes leave in the picture's tiles (white
+/// patches on skin indoors, 1 Dec: walking in Jason's house).
+fn most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default();
+        let most = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(4.0);
+        if !set.is_empty() {
+            tracing::info!(most, "the title's own indirect light is kept up to this multiple of the estimate (VICTORY_AMBIENT_MOST)");
+        }
+        most
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -1476,7 +1492,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views<'_>) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most().to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = if use_dedup && !intra_skip { frame_stamp } else { 0 };
