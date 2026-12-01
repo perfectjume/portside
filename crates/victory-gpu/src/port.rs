@@ -286,6 +286,69 @@ pub(crate) fn steps_waited() {
 }
 static STEPS_WAITED: AtomicU64 = AtomicU64::new(0);
 
+/// `VICTORY_PORT_COPY_TRACE=1` (diagnostics, off): logs the title's buffer copies done on the CPU
+/// that touch in-place memory (the first 80, then every 1000th) with the frame, whether flights
+/// are in the air and whether the destination is in place too, and the CPU fills that read
+/// bytes such a copy wrote in the last 64 copies (the first 80, then every 1000th).
+pub(crate) fn copy_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_COPY_TRACE").is_some_and(|v| v == "1"))
+}
+
+static TRACED_COPIES: AtomicU64 = AtomicU64::new(0);
+static TRACED_FILLS: AtomicU64 = AtomicU64::new(0);
+/// The last 64 in-place copies' destinations: (start, end, frame).
+static RECENT: Mutex<[(usize, usize, u64); 64]> = Mutex::new([(0, 0, 0); 64]);
+
+pub(crate) fn trace_copy(dst: usize, src: usize, len: usize) {
+    if !copy_trace() || !(touches(src, len) || touches(dst, len)) {
+        return;
+    }
+    let n = TRACED_COPIES.fetch_add(1, Ordering::Relaxed);
+    let frame = crate::frame::current();
+    if touches(dst, len) {
+        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        recent[(n % 64) as usize] = (dst, dst + len, frame);
+    }
+    if n < 80 || n % 1000 == 0 {
+        tracing::info!(
+            n,
+            frame,
+            dst = format_args!("{dst:#x}"),
+            src = format_args!("{src:#x}"),
+            len,
+            src_in_place = touches(src, len),
+            dst_in_place = touches(dst, len),
+            flying = crate::host::flights_in_air(),
+            "port copy trace: a title buffer copy done on the CPU"
+        );
+    }
+}
+
+pub(crate) fn trace_fill(dst: usize, src: usize, len: usize) {
+    if !copy_trace() || !touches(src, len) {
+        return;
+    }
+    let hit = {
+        let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        recent.iter().find(|r| r.1 > r.0 && src < r.1 && src + len > r.0).copied()
+    };
+    let Some((from, to, frame)) = hit else { return };
+    let n = TRACED_FILLS.fetch_add(1, Ordering::Relaxed);
+    if n < 80 || n % 1000 == 0 {
+        tracing::info!(
+            n,
+            frame = crate::frame::current(),
+            copy_frame = frame,
+            dst = format_args!("{dst:#x}"),
+            src = format_args!("{src:#x}"),
+            len,
+            copied = format_args!("{from:#x}..{to:#x}"),
+            "port copy trace: a CPU fill reads bytes an in-place copy wrote"
+        );
+    }
+}
+
 /// Whether a CPU step reading `[at, at + len)` reads in-place memory.
 pub(crate) fn reads_in_place(at: usize, len: usize) -> bool {
     touches(at, len)

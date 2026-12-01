@@ -5379,6 +5379,11 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
 }
 
 /// Whether anything is in the air.
+/// [`flying`], for diagnostics elsewhere.
+pub(crate) fn flights_in_air() -> bool {
+    flying()
+}
+
 fn flying() -> bool {
     if !late() {
         return false;
@@ -14323,6 +14328,7 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     crate::port::copied(dst, src, len);
+                    crate::port::trace_copy(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -14339,6 +14345,7 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
+                    crate::port::trace_fill(dst, src, len);
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
