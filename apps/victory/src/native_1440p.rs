@@ -78,11 +78,15 @@ fn scanout_pool_size(width: u32, height: u32) -> Result<u32> {
 /// `hd_ui` (an output below 1440p only): the title's 1440p/4K interface tier
 /// is kept (`IS_OVER_1080P`, `ASSET_TIER_CMP_*` patched); without it, the
 /// title chooses its interface for the output as it is (its own 1080p tier).
+///
+/// `ui_plane`: the interface is drawn on its own plane (`prepare_ui_plane`),
+/// so the Settings viewport keeps loading the plane's size, as it does stock.
 pub(super) fn prepare_output(
     image: &mut PreparedImage,
     output: (u32, u32),
     render: (u32, u32),
     hd_ui: bool,
+    ui_plane: bool,
 ) -> Result<(u32, u32)> {
     let (out_w, out_h) = output;
     let (render_width, render_height) = render;
@@ -137,14 +141,17 @@ pub(super) fn prepare_output(
 
     // Settings lays out its preview panels with a viewport setter of its
     // own that loads the legacy UI size (3840x2160) even when a smaller UI
-    // surface was made: it reads the selected SDR mode instead.
+    // surface was made: it reads the selected SDR mode instead. With the
+    // interface on its own plane that size is the plane's: left as it is.
     let viewport = field::<8>(image, UI_VIEWPORT_LOAD)?;
     ensure!(
         *viewport == [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05],
         "unexpected Settings viewport size load"
     );
-    let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
-    viewport[4..].copy_from_slice(&displacement.to_le_bytes());
+    if !ui_plane {
+        let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
+        viewport[4..].copy_from_slice(&displacement.to_le_bytes());
+    }
     Ok((render_width, render_height))
 }
 
@@ -153,13 +160,101 @@ pub(super) fn prepare_output(
 pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
     let render = if render_1080p { (WIDTH_1080, HEIGHT_1080) } else { (WIDTH, HEIGHT) };
     // (A 1440p output is over 1080p for the title itself: `hd_ui` changes nothing.)
-    prepare_output(image, (WIDTH, HEIGHT), render, true)
+    prepare_output(image, (WIDTH, HEIGHT), render, true, false)
 }
 
 /// Patches `image` for a native 1920x1080 output and 1920x1080 scene; with
-/// `hd_ui`, the interface the title has at 1440p and 4K is kept (`prepare_output`).
-pub(super) fn prepare_1080p(image: &mut PreparedImage, hd_ui: bool) -> Result<(u32, u32)> {
-    prepare_output(image, (WIDTH_1080, HEIGHT_1080), (WIDTH_1080, HEIGHT_1080), hd_ui)
+/// `hd_ui`, the interface the title has at 1440p and 4K is kept; with
+/// `ui_plane`, the interface is on its own plane (`prepare_ui_plane`, applied
+/// first) and the Settings viewport is left stock (`prepare_output`).
+pub(super) fn prepare_1080p(image: &mut PreparedImage, hd_ui: bool, ui_plane: bool) -> Result<(u32, u32)> {
+    prepare_output(image, (WIDTH_1080, HEIGHT_1080), (WIDTH_1080, HEIGHT_1080), hd_ui, ui_plane)
+}
+
+/// The title can draw its interface on a plane of its own, the "UI plane"
+/// the console's display scales to the screen: its video settings
+/// (`[settings manager]+0x450`: a flag at +0x1e8, the plane's size at
+/// +0x1ec/+0x1f0, the display's at +0x204/+0x208) say so, and the device
+/// parameters carry it (+0x13c, the size at +0x134/+0x138; `0x14a9438f4`,
+/// `0x14a9438ec`/`f0` once copied). Then the interface's canvas is the
+/// plane's (`0x141de4030`), its targets are made at that size
+/// (`0x145eb2590`) and the frame is presented with the plane as a second one.
+/// Here the flag is off: the interface is drawn into the output at its own
+/// pixel size, which the title designs for a 1440p plane (the HUD, menus and
+/// prompts keep their 1440p size at every output; only trees laid out against
+/// the canvas follow it). Its three readers are patched to a 2560x1440 plane.
+///
+/// `0x1407b4e10` picks the plane's size (the settings' when the flag is set,
+/// else the display's) into its last two outputs: they get 2560 and 1440.
+const UI_PLANE_SIZE_PICK: u32 = 0x007b_4ec1;
+const STOCK_UI_PLANE_SIZE_PICK: &str = "6edc2d9aa10e20397c17be7642f15260625433ac75c9af7d5755536b16f7b814";
+/// `0x141e0fb30` (the device parameters made at the start) copies the flag:
+/// `mov al, [rdi+0x1e8]` becomes `mov al, 1` (the size comes from the pick).
+const UI_PLANE_FLAG_COPY: u32 = 0x01e0_fb69;
+const STOCK_UI_PLANE_FLAG_COPY: &str = "79b808935d64ed64f88414b9bb8f696c996005b2ce05e5a81ac93b3c6218f739";
+/// `0x1426192a0` (the parameters made again after a change of the settings)
+/// reads the flag and the size into its own copy, before `0x141de4030`.
+const UI_PLANE_REBUILD: u32 = 0x0261_92d2;
+const STOCK_UI_PLANE_REBUILD: &str = "3b563737bf19ca4ed754a63c464f01cc73b0d01c2d5f089fd302c90a7bd3eabe";
+/// The plane: the title's interface design size.
+const UI_PLANE: (u32, u32) = (WIDTH, HEIGHT);
+
+/// `nop dword [rax+rax+0]`.
+const NOP8: [u8; 8] = [0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0];
+
+/// The size pick's 46 bytes: `mov rcx, [rsp+0xc0]` (its last output, as
+/// before), `mov dword [rbp], w`, `mov dword [rcx], h`, nops. What follows is
+/// the function's epilogue: rdi, rsi and eax, no longer set, are not read.
+fn ui_plane_size_pick() -> [u8; 46] {
+    let (w, h) = UI_PLANE;
+    let mut code = [0x90; 46];
+    code[..8].copy_from_slice(&[0x48, 0x8b, 0x8c, 0x24, 0xc0, 0, 0, 0]);
+    code[8..11].copy_from_slice(&[0xc7, 0x45, 0x00]);
+    code[11..15].copy_from_slice(&w.to_le_bytes());
+    code[15..17].copy_from_slice(&[0xc7, 0x01]);
+    code[17..21].copy_from_slice(&h.to_le_bytes());
+    for at in [21, 29, 37] {
+        code[at..at + 8].copy_from_slice(&NOP8);
+    }
+    code
+}
+
+/// The rebuild's 46 bytes: `mov dword [rsi+0x134], w`, `mov dword
+/// [rsi+0x138], h`, `mov byte [rsi+0x13c], 1`, `mov rcx, rsi` (the argument
+/// of the call that follows, as before), nops.
+fn ui_plane_rebuild() -> [u8; 46] {
+    let (w, h) = UI_PLANE;
+    let mut code = [0x90; 46];
+    code[..6].copy_from_slice(&[0xc7, 0x86, 0x34, 0x01, 0, 0]);
+    code[6..10].copy_from_slice(&w.to_le_bytes());
+    code[10..16].copy_from_slice(&[0xc7, 0x86, 0x38, 0x01, 0, 0]);
+    code[16..20].copy_from_slice(&h.to_le_bytes());
+    code[20..27].copy_from_slice(&[0xc6, 0x86, 0x3c, 0x01, 0, 0, 0x01]);
+    code[27..30].copy_from_slice(&[0x48, 0x89, 0xf1]);
+    code[30..38].copy_from_slice(&NOP8);
+    code[38..46].copy_from_slice(&NOP8);
+    code
+}
+
+/// Patches `image` so that the title draws its interface on a 2560x1440 plane
+/// of its own, presented as a second plane and scaled to the screen with the
+/// frame (`VICTORY_1080P_UI_PLANE=1`), as on the console: the HUD, menus and
+/// prompts then keep their proportions at a 1080p output. Use with
+/// `prepare_1080p(.., ui_plane: true)`. Every field is checked first; nothing
+/// is written if one differs.
+pub(super) fn prepare_ui_plane(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the interface plane is only known for the retail build {RETAIL_BUILD}"
+    );
+    ensure!(same(&field::<46>(image, UI_PLANE_SIZE_PICK)?[..], STOCK_UI_PLANE_SIZE_PICK), "unexpected interface plane size pick");
+    ensure!(same(&field::<6>(image, UI_PLANE_FLAG_COPY)?[..], STOCK_UI_PLANE_FLAG_COPY), "unexpected interface plane flag copy");
+    ensure!(same(&field::<46>(image, UI_PLANE_REBUILD)?[..], STOCK_UI_PLANE_REBUILD), "unexpected interface plane rebuild");
+    *field::<46>(image, UI_PLANE_SIZE_PICK)? = ui_plane_size_pick();
+    // `mov al, 1` and a 4-byte nop.
+    *field::<6>(image, UI_PLANE_FLAG_COPY)? = [0xb0, 0x01, 0x0f, 0x1f, 0x40, 0x00];
+    *field::<46>(image, UI_PLANE_REBUILD)? = ui_plane_rebuild();
+    Ok(())
 }
 
 /// The title's renderer selection: `mov eax, 6; cmovne eax, ecx` (the
@@ -260,7 +355,7 @@ mod tests {
         let bytes = std::fs::read(path).unwrap();
         for hd_ui in [true, false] {
             let mut image = victory_loader::prepare(&bytes).unwrap();
-            assert_eq!(prepare_1080p(&mut image, hd_ui).unwrap(), (WIDTH_1080, HEIGHT_1080));
+            assert_eq!(prepare_1080p(&mut image, hd_ui, false).unwrap(), (WIDTH_1080, HEIGHT_1080));
             let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
             assert_eq!(mode[..4], WIDTH_1080.to_le_bytes());
             assert_eq!(mode[4..8], HEIGHT_1080.to_le_bytes());
@@ -281,8 +376,50 @@ mod tests {
                 assert_eq!(same(&cmp[..], STOCK_ASSET_TIER_CMP), !hd_ui);
             }
             // Patched once, the image is no longer the stock one: refused.
-            assert!(prepare_1080p(&mut image, hd_ui).is_err());
+            assert!(prepare_1080p(&mut image, hd_ui, false).is_err());
         }
+    }
+
+    /// The plane's code: its sizes where the instructions take them, and the
+    /// lengths of the stock code it replaces.
+    #[test]
+    fn ui_plane_code_holds_the_plane_size() {
+        let (w, h) = UI_PLANE;
+        let pick = ui_plane_size_pick();
+        assert_eq!(pick[..8], [0x48, 0x8b, 0x8c, 0x24, 0xc0, 0, 0, 0]);
+        assert_eq!(pick[8..11], [0xc7, 0x45, 0x00]);
+        assert_eq!(pick[11..15], w.to_le_bytes());
+        assert_eq!(pick[15..17], [0xc7, 0x01]);
+        assert_eq!(pick[17..21], h.to_le_bytes());
+        assert_eq!(pick[45], 0x90);
+        let rebuild = ui_plane_rebuild();
+        assert_eq!(rebuild[6..10], w.to_le_bytes());
+        assert_eq!(rebuild[16..20], h.to_le_bytes());
+        assert_eq!(rebuild[20..27], [0xc6, 0x86, 0x3c, 0x01, 0, 0, 0x01]);
+        assert_eq!(rebuild[27..30], [0x48, 0x89, 0xf1]);
+        assert_eq!((w, h), (2560, 1440));
+    }
+
+    /// With the retail executable (as above): the plane's three readers are
+    /// patched, the 1080p output's other fields are as without it, and the
+    /// Settings viewport keeps its stock load; patched once, refused.
+    #[test]
+    fn patches_the_retail_image_for_the_ui_plane() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        prepare_ui_plane(&mut image).unwrap();
+        assert_eq!(prepare_1080p(&mut image, true, true).unwrap(), (WIDTH_1080, HEIGHT_1080));
+        assert_eq!(*field::<46>(&mut image, UI_PLANE_SIZE_PICK).unwrap(), ui_plane_size_pick());
+        assert_eq!(*field::<6>(&mut image, UI_PLANE_FLAG_COPY).unwrap(), [0xb0, 0x01, 0x0f, 0x1f, 0x40, 0x00]);
+        assert_eq!(*field::<46>(&mut image, UI_PLANE_REBUILD).unwrap(), ui_plane_rebuild());
+        let load = *field::<8>(&mut image, UI_VIEWPORT_LOAD).unwrap();
+        assert_eq!(load, [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05]);
+        let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
+        assert_eq!(mode[..8], [WIDTH_1080.to_le_bytes(), HEIGHT_1080.to_le_bytes()].concat()[..]);
+        assert!(prepare_ui_plane(&mut image).is_err());
     }
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`

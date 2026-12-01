@@ -169,6 +169,9 @@ pub fn run(
     // `VICTORY_1080P_HD_UI=0`: a 1080p output gets the title's own 1080p interface; unset
     // or 1 (as before), the one it has at 1440p and 4K (`native_1440p::prepare_output`).
     let hd_ui_1080p = std::env::var("VICTORY_1080P_HD_UI").as_deref() != Ok("0");
+    // `VICTORY_1080P_UI_PLANE=1`: at a 1080p output the title draws its interface on a
+    // 2560x1440 plane of its own, scaled to the picture (`native_1440p::prepare_ui_plane`).
+    let ui_plane_1080p = std::env::var("VICTORY_1080P_UI_PLANE").as_deref() == Ok("1");
     let images = if native_1080p || native_1440p {
         let (out_w, out_h, tag) = if native_1080p {
             anyhow::ensure!(matches!(console, Console::SeriesX), "1080p output needs the Series X profile");
@@ -180,8 +183,21 @@ pub fn run(
         if !native_1080p && upscaler.is_some() && render_1080p {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
+        // The plane first: it writes nothing unless all its fields are stock, and only
+        // then does the 1080p output leave the Settings viewport as it is.
+        let ui_plane = native_1080p
+            && ui_plane_1080p
+            && match native_1440p::prepare_ui_plane(&mut prepared) {
+                Ok(()) => true,
+                Err(e) => {
+                    println!("interface      VICTORY_1080P_UI_PLANE is left out: {e:#}");
+                    false
+                }
+            };
+        // (Its image goes to folders of its own: `...-uiplane-...`.)
+        let plane = if ui_plane { "-uiplane" } else { "" };
         let patched = if native_1080p {
-            native_1440p::prepare_1080p(&mut prepared, hd_ui_1080p)
+            native_1440p::prepare_1080p(&mut prepared, hd_ui_1080p, ui_plane)
         } else {
             native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
         };
@@ -196,6 +212,9 @@ pub fn run(
                     "the game's own 1080p tier (VICTORY_1080P_HD_UI=0)"
                 }
             );
+            if ui_plane {
+                println!("interface      drawn on its own 2560x1440 plane, scaled to the 1080p picture (VICTORY_1080P_UI_PLANE=1)");
+            }
         }
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
@@ -215,7 +234,7 @@ pub fn run(
                     "display        {out_w}x{out_h} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-{tag}-upscaler-{}-sdr", mode.name()))?
+                cfg.cache_subdir(&format!("images/native-{tag}{plane}-upscaler-{}-sdr", mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
@@ -225,7 +244,7 @@ pub fn run(
                 // (1080p: `images/native-1080p-hd-sdr` as before, or `native-1080p-sdr`
                 // with the game's own 1080p interface.)
                 let subdir = if native_1080p {
-                    format!("images/native-{tag}-sdr")
+                    format!("images/native-{tag}{plane}-sdr")
                 } else if render_1080p {
                     "images/1080p-to-1440p-sdr".to_owned()
                 } else {
