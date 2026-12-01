@@ -458,10 +458,28 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// its last 1,905 tiles, the lowest of the picture. The console runs what it
 /// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
 /// dispatch packets and group numbers are the same; D3D12 does not look at
-/// indirect counts. Other cards stay at 65,535.
-fn widest(amd: bool) -> u32 {
+/// indirect counts. So does an NVIDIA card ([`wide_card`]): on an RTX 4080
+/// (driver 617.42) every group of 65,536 to 2^20 in x, and of 100,000 x 2,
+/// ran once under its own number (`any_card_runs_wide_indirect_dispatches`,
+/// 2 Dec 2026). Held at 65,535 there, the first list lost the lowest tiles
+/// of the picture with ray tracing on: a band of stale light over the lower
+/// screen. Other cards stay at 65,535.
+fn widest(wide: bool) -> u32 {
     let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if amd && on { 1 << 20 } else { 65_535 }
+    if wide && on { 1 << 20 } else { 65_535 }
+}
+
+/// Whether `device`'s card runs indirect dispatches of more than 65,535
+/// groups in x as asked ([`widest`]): AMD's and NVIDIA's.
+pub(crate) fn wide_card(device: &ID3D12Device) -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+    // SAFETY: plain queries.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .is_ok_and(|d| matches!(d.VendorId, 0x1002 | 0x10de))
+    }
 }
 
 /// Whether `device` is an AMD card's.
@@ -487,7 +505,7 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_card(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -1603,6 +1621,68 @@ void main() {
             }
             let mb = f64::from(rounds * passes * pieces) / 16.0;
             println!("{rounds} rounds of {passes} passes of {pieces} pieces: {best:.2} ms ({mb:.0} MB, {:.0} GB/s)", mb / best / 1.024);
+        }
+    }
+
+    /// Whether the card runs indirect dispatches of more than 65,535 groups
+    /// in x as asked (ignored: a question to the card, not a check of ours).
+    /// Every group counts itself in its own word and in the total: each word
+    /// must be 1 and the total the count asked for. `VICTORY_BENCH_WARP=1`:
+    /// on the software adapter.
+    #[test]
+    #[ignore]
+    fn any_card_runs_wide_indirect_dispatches() {
+        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
+            return;
+        };
+        const SOURCE: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer hits : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
+    if (i == 0) {
+        uint prev;
+        hits.InterlockedAdd(0, 1, prev);
+        hits.InterlockedAdd(4 * (1 + g.x + g.y * 2000000), 1, prev);
+    }
+}
+"#;
+        let pass = compile_cs(&gpu.device, SOURCE).expect("the pass must compile");
+        let sig = gpu.signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32, 12);
+        for (x, y) in [(60_000u32, 1u32), (65_535, 1), (65_536, 1), (67_440, 1), (100_000, 1), (300_000, 1), (1 << 20, 1), (100_000, 2)] {
+            let words = 1 + 2_000_000 * y as usize;
+            let (hits, data, at) = gpu.shared_buffer(4 * words as u64);
+            let (args, arg_data, _) = gpu.shared_buffer(64);
+            // SAFETY: inside the mappings.
+            unsafe {
+                std::ptr::write_bytes(data, 0, 4 * words);
+                arg_data.cast::<[u32; 3]>().write([x, y, 1]);
+                gpu.list.SetComputeRootSignature(&pass.root);
+                gpu.list.SetPipelineState(&pass.pso);
+                gpu.list.SetComputeRootUnorderedAccessView(0, at);
+                gpu.list.ExecuteIndirect(&sig, 1, &args, 0, None, 0);
+            }
+            gpu.submit_and_wait();
+            // SAFETY: the card is done; inside the mapping.
+            let words: &[u32] = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), words) };
+            let total = words[0];
+            let mut ran = 0u64;
+            let mut twice = 0u64;
+            let mut first_missing = None;
+            for gy in 0..y as usize {
+                for gx in 0..x as usize {
+                    match words[1 + gx + gy * 2_000_000] {
+                        0 => {
+                            first_missing.get_or_insert((gx, gy));
+                        }
+                        1 => ran += 1,
+                        _ => twice += 1,
+                    }
+                }
+            }
+            println!("asked {x} x {y}: total {total}, groups that ran once {ran}, more than once {twice}, first missing {first_missing:?}");
+            drop(hits);
         }
     }
 
@@ -3559,8 +3639,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         out
     }
 
-    /// An AMD card runs every group of an indirect dispatch of more than
-    /// 65,535, each under its own number: the title's tile lists
+    /// An AMD or NVIDIA card runs every group of an indirect dispatch of
+    /// more than 65,535, each under its own number: the title's tile lists
     /// ([`widest`]), clamped one by one and in a batch. Others are not asked.
     #[test]
     fn card_runs_wide_indirect_dispatches() {
@@ -3580,7 +3660,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut gpu) = WarpHarness::on(false) else {
             return;
         };
-        if !amd(&gpu.device) || widest(true) == 65_535 {
+        if !wide_card(&gpu.device) || widest(true) == 65_535 {
             return;
         }
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
