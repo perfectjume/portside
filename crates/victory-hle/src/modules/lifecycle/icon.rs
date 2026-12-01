@@ -19,6 +19,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HICON};
 /// The logo's files, smallest first.
 const LOGOS: [(u32, &str); 3] = [(44, "xbs_logo_44.png"), (150, "xbs_logo_150.png"), (480, "xbs_logo_480.png")];
 
+/// An icon of the user's own choosing, under `%LOCALAPPDATA%`: when the file is there, the
+/// window's icon at every size, drawn as it is (a square PNG, transparency kept). It is not part
+/// of the layer or the game, and nothing here writes it (the launcher reads the same file).
+const OWN_ICON: &str = "victory\\icon\\icon.png";
+
 /// The artwork with the logo in its middle, and its size.
 const SPLASH: &str = "xbs_splash.png";
 const SPLASH_SIZE: (f32, f32) = (1920.0, 1080.0);
@@ -96,12 +101,25 @@ fn icons() -> Option<(HICON, HICON)> {
             let (big, small) = unsafe { (wm::GetSystemMetrics(wm::SM_CXICON), wm::GetSystemMetrics(wm::SM_CXSMICON)) };
             let side = |px: i32| px.clamp(16, 256) as u32;
             let sides = (side(big), side(small));
-            let splashed = dirs.iter().find_map(|dir| {
+            // An icon of the user's own choosing first ([`OWN_ICON`]), as it is drawn.
+            let own = std::env::var_os("LOCALAPPDATA")
+                .map(|base| PathBuf::from(base).join(OWN_ICON))
+                .and_then(|path| png::decode(&std::fs::read(path).ok()?))
+                .and_then(|image| {
+                    let whole = [0.0, 0.0, image.width as f32, image.height as f32];
+                    let made = (
+                        make_icon(&shrink_rounded(&image, whole, sides.0, 0.0), sides.0)?,
+                        make_icon(&shrink_rounded(&image, whole, sides.1, 0.0), sides.1)?,
+                    );
+                    tracing::info!(big, small, "window icon: the user's own (%LOCALAPPDATA%\\{OWN_ICON})");
+                    Some(made)
+                });
+            let splashed = own.or_else(|| dirs.iter().find_map(|dir| {
                 let splash = png::decode(&std::fs::read(dir.join(SPLASH)).ok()?)?;
                 let made = (make_icon(&from_splash(&splash, sides.0), sides.0)?, make_icon(&from_splash(&splash, sides.1), sides.1)?);
                 tracing::info!(dir = %dir.display(), big, small, "window icon: the game's logo, from its splash");
                 Some(made)
-            });
+            }));
             let made = splashed.or_else(|| {
                 dirs.iter().find_map(|dir| {
                     let made = (icon(dir, sides.0)?, icon(dir, sides.1)?);
@@ -171,14 +189,19 @@ fn sharpen(pixels: &mut [u8], side: u32, amount: f32) {
 /// `area` (left, top, right, bottom, in `image`'s pixels) of `image` scaled to `side` x `side`
 /// (box filter; an area not square is fitted in the middle), with rounded corners:
 /// straight-alpha BGRA, top row first.
-fn shrink(image: &png::Image, [ax0, ay0, ax1, ay1]: [f32; 4], side: u32) -> Vec<u8> {
+fn shrink(image: &png::Image, area: [f32; 4], side: u32) -> Vec<u8> {
+    shrink_rounded(image, area, side, CORNER)
+}
+
+/// [`shrink`] with corners rounded by `corner` of the side (0: as the image is).
+fn shrink_rounded(image: &png::Image, [ax0, ay0, ax1, ay1]: [f32; 4], side: u32, corner: f32) -> Vec<u8> {
     let (ax0, ay0) = (ax0.max(0.0), ay0.max(0.0));
     let (ax1, ay1) = (ax1.min(image.width as f32), ay1.min(image.height as f32));
     let (w, h) = ((ax1 - ax0).max(1.0), (ay1 - ay0).max(1.0));
     let fit = (side as f32 / w).min(side as f32 / h);
     let (dw, dh) = (w * fit, h * fit);
     let (ox, oy) = ((side as f32 - dw) / 2.0, (side as f32 - dh) / 2.0);
-    let radius = side as f32 * CORNER;
+    let radius = side as f32 * corner;
     let mut out = vec![0u8; (side * side * 4) as usize];
     for y in 0..side {
         for x in 0..side {
