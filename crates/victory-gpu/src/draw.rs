@@ -2409,6 +2409,8 @@ impl State {
                 if !crate::host::wait_one_landing(50) {
                     break;
                 }
+                // (The relay may queue what landed a moment after the count moves.)
+                crate::host::release_landed_tables();
                 if let Some(first) = host.dynamic(want) {
                     found = Some((first, want));
                     break;
@@ -2429,6 +2431,7 @@ impl State {
         } else {
             crate::host::note_fence_settle("dynamic descriptor slots ran out");
             crate::host::settle_for_fence();
+            crate::host::release_landed_tables();
             if let Some(first) = host.dynamic(want) {
                 (first, want)
             } else if want > n
@@ -2449,6 +2452,7 @@ impl State {
                 return None;
             }
         };
+        DYNAMIC_TAKEN.fetch_add(u64::from(got), Ordering::Relaxed);
         self.dynamic.push((heap_ptr, host_id, first, got));
         if got > n {
             self.dynamic_slab = (heap_ptr, host_id, first + n, got - n);
@@ -5955,7 +5959,7 @@ impl State {
         self.buffers_written(true);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.ambient_role()
-            && crate::ambient::on()
+            && crate::ambient::on_for(role)
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
@@ -7787,7 +7791,7 @@ impl State {
         let single = max == 1 && count.is_none();
         let is_miss_ambient = compute
             && p.ambient_role() == Some(crate::ambient::Role::Miss)
-            && crate::ambient::on();
+            && crate::ambient::on_for(crate::ambient::Role::Miss);
         let alone = p.is_builder()
             || (kind == MESH && mesh_test() == 2)
             || (!compute && self.is_bake_draw(p))
@@ -8396,7 +8400,7 @@ impl State {
         if compute
             && !joined
             && let Some(role @ crate::ambient::Role::Miss) = p.ambient_role()
-            && crate::ambient::on()
+            && crate::ambient::on_for(role)
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {
@@ -8618,6 +8622,9 @@ struct FreshTable {
     ready: Vec<((usize, usize, bool, usize), bool)>,
 }
 
+/// Dynamic slots taken from the pool by lists (whole slabs and exact requests), for the tally below.
+static DYNAMIC_TAKEN: AtomicU64 = AtomicU64::new(0);
+
 /// Counts the tables made afresh in dynamic slots and their sizes, and logs every 5 s: how many,
 /// how many slots, the largest with what they hold (1 Dec: with ray tracing on the dynamic slots
 /// ran out ~98,000 times in a run, each a settle of the card).
@@ -8656,9 +8663,10 @@ fn note_fresh_table(n: u32, has_cbv: bool, picked: usize, indexed: usize, pipeli
             .map(|(n, cbv, picked, indexed, p)| format!("{n} slots (cbv {cbv}, {picked} picked of {indexed} indexed, pipeline {p:#x})"))
             .collect();
         tracing::info!(
-            "tables made afresh in dynamic slots: {:.0} a frame, {:.0} slots a frame; the largest: {}",
+            "tables made afresh in dynamic slots: {:.0} a frame, {:.0} slots a frame ({:.0} taken from the pool a frame, slabs included); the largest: {}",
             t.tables as f64 / frames,
             t.slots as f64 / frames,
+            DYNAMIC_TAKEN.swap(0, Ordering::Relaxed) as f64 / frames,
             biggest.join("; ")
         );
         *t = Tally { since: Some(now), tables: 0, slots: 0, frames: frame, biggest: Vec::new() };

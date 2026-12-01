@@ -6136,6 +6136,13 @@ pub(crate) fn wait_one_landing(ms: u64) -> bool {
     true
 }
 
+/// [`release_newly_landed`] for a recording thread that found the dynamic slots used up: what has
+/// landed gives its tables back now, not at the submitting thread's next landing (1 Dec: right
+/// after a settle only ~1,500 of 243,712 slots were free, the landed lists' tables still queued).
+pub(crate) fn release_landed_tables() {
+    release_newly_landed();
+}
+
 /// Releases dynamic descriptor tables on newly landed flights off
 /// `victory-relay` immediately (without waiting for `bury_lag`) and moves
 /// them into `line.landed` for delayed allocator/list recycling.
