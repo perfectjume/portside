@@ -320,6 +320,13 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
+        // `VICTORY_LIST_PROGRAMS=1` (experiments): every pipeline once, its shaders' hashes (as the card's
+        // time by command names them) and the program names in their containers.
+        static LIST_PROGRAMS: OnceLock<bool> = OnceLock::new();
+        if *LIST_PROGRAMS.get_or_init(|| std::env::var_os("VICTORY_LIST_PROGRAMS").is_some_and(|v| v == "1")) {
+            let hashes: Vec<String> = shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+            tracing::info!(shaders = %hashes.join(", "), names = %program_names(&shaders), left_out = ?left_out, "a pipeline's programs");
+        }
         Pending {
             screen,
             scene_input,
