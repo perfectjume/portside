@@ -53,9 +53,8 @@ const ASSET_TIER_CMP_2: u32 = 0x01a3_f692;
 const STOCK_ASSET_TIER_CMP: &str =
     "288955dbfbe07a5fca10678fb8ac529b0c393e79fd52d65e4f4a69a8b2a55e0d";
 
-/// Two 64 KiB-aligned, tiled RGBA8 scanout buffers, rounded to 2 MiB to match
-/// the title's allocation check.
-fn scanout_pool_size(width: u32, height: u32) -> Result<u32> {
+/// Two 64 KiB-aligned, tiled RGBA8 scanout buffers of `width`x`height`.
+fn scanout_buffers(width: u32, height: u32) -> Result<u64> {
     let texture = Texture::new(&TextureDesc {
         dimension: Dimension::Tex2d,
         width,
@@ -67,9 +66,26 @@ fn scanout_pool_size(width: u32, height: u32) -> Result<u32> {
         swizzle: Swizzle::SW_64KB_D_X,
     })
     .map_err(|error| anyhow::anyhow!("{width}x{height} scanout layout: {error:?}"))?;
-    Ok(u32::try_from(
-        (texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20),
-    )?)
+    Ok(texture.size.next_multiple_of(64 * 1024) * 2)
+}
+
+/// The scanout reservation for the buffers of `planes` (each `(width,
+/// height)`), rounded to 2 MiB: the title's bump allocator (`0x1456a2a60`)
+/// stops at an int3 when a buffer does not fit, and `0x14247ad10` at one when
+/// 2 MiB or more are left over. With its interface on its own plane the title
+/// takes that plane's buffers (`0x145eb2590`, 2560x1440 RGBA8) from it first.
+fn scanout_pool(planes: &[(u32, u32)]) -> Result<u32> {
+    let mut bytes = 0;
+    for &(width, height) in planes {
+        bytes += scanout_buffers(width, height)?;
+    }
+    Ok(u32::try_from(bytes.next_multiple_of(2 << 20))?)
+}
+
+/// Two 64 KiB-aligned, tiled RGBA8 scanout buffers, rounded to 2 MiB to match
+/// the title's allocation check.
+fn scanout_pool_size(width: u32, height: u32) -> Result<u32> {
+    scanout_pool(&[(width, height)])
 }
 
 /// Patches `image` for a `output` SDR display (`(2560, 1440)` or `(1920, 1080)`)
@@ -130,7 +146,8 @@ pub(super) fn prepare_output(
         }
     }
 
-    let pool_size = scanout_pool_size(out_w, out_h)?;
+    // With the interface on its own plane its buffers come from the same reservation.
+    let pool_size = if ui_plane { scanout_pool(&[UI_PLANE, (out_w, out_h)])? } else { scanout_pool_size(out_w, out_h)? };
     let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
     ensure!(*reservation == [0xb9, 0, 0, 0, 4], "unexpected Series X scanout reservation");
     reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
@@ -380,6 +397,21 @@ mod tests {
         }
     }
 
+    /// The reservation with the interface plane holds its two 2560x1440
+    /// buffers (0xf00000 each: the size the title asked for when the 1080p
+    /// reservation alone was too small) and the output's two, with less than
+    /// 2 MiB left over (the title's check).
+    #[test]
+    fn scanout_pool_holds_the_ui_plane_buffers() {
+        assert_eq!(scanout_buffers(2560, 1440).unwrap(), 2 * 0xf0_0000);
+        assert_eq!(scanout_buffers(1920, 1080).unwrap(), 2 * 0x87_0000);
+        let used = scanout_buffers(2560, 1440).unwrap() + scanout_buffers(1920, 1080).unwrap();
+        let pool = u64::from(scanout_pool(&[UI_PLANE, (WIDTH_1080, HEIGHT_1080)]).unwrap());
+        assert_eq!(pool, 0x300_0000);
+        assert!(pool >= used && pool - used < 2 << 20, "pool={pool:#x} used={used:#x}");
+        assert_eq!(scanout_pool(&[(WIDTH_1080, HEIGHT_1080)]).unwrap(), scanout_pool_size(WIDTH_1080, HEIGHT_1080).unwrap());
+    }
+
     /// The plane's code: its sizes where the instructions take them, and the
     /// lengths of the stock code it replaces.
     #[test]
@@ -419,6 +451,11 @@ mod tests {
         assert_eq!(load, [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05]);
         let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
         assert_eq!(mode[..8], [WIDTH_1080.to_le_bytes(), HEIGHT_1080.to_le_bytes()].concat()[..]);
+        // The scanout reservation holds the plane's buffers too.
+        let reservation = *field::<5>(&mut image, SCANOUT_RESERVATION).unwrap();
+        assert_eq!(reservation[0], 0xb9);
+        let pool = u32::from_le_bytes(reservation[1..].try_into().unwrap());
+        assert_eq!(pool, scanout_pool(&[UI_PLANE, (WIDTH_1080, HEIGHT_1080)]).unwrap());
         assert!(prepare_ui_plane(&mut image).is_err());
     }
 
