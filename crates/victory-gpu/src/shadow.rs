@@ -4400,6 +4400,8 @@ impl Shadow {
         // In-place buffers map title memory directly: keep the shadow alive on
         // the list until reset without emitting a no-op `Step::Refresh`.
         if self.place.is_some() {
+            #[cfg(feature = "diagnostics")]
+            crate::port_map::read(address, len.min(self.left(address)));
             list.keep_shadow(self);
             return;
         }
@@ -4492,6 +4494,8 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            #[cfg(feature = "diagnostics")]
+            crate::port_map::write(address, clamped);
             return;
         }
         // Write-combined title memory, which the title's CPU does not read

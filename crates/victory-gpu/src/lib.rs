@@ -57,6 +57,8 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod port;
+#[cfg(feature = "diagnostics")]
+mod port_map;
 #[cfg(windows)]
 mod land;
 pub mod list;

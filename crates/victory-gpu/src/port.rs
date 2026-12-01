@@ -240,6 +240,12 @@ fn committed(at: usize, len: usize) -> bool {
     true
 }
 
+/// The title memory of every region opened now: start and end (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn regions_now() -> Vec<(u64, u64)> {
+    REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|r| (r.start, r.end)).collect()
+}
+
 fn bounds(regions: &[Region]) {
     let lo = regions.iter().map(|r| r.start).min().unwrap_or(0);
     let hi = regions.iter().map(|r| r.end).max().unwrap_or(0);
