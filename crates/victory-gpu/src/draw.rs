@@ -5963,8 +5963,28 @@ impl State {
         let alpha_too = *ALPHA_TOO.get_or_init(|| {
             !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0")
         });
+        // `VICTORY_AMBIENT_SPECULAR_LAYERS=<n>[,..]`: those layers (the miss program's first root
+        // constant) take the estimate too; each layer value seen is logged once.
+        static MORE_LAYERS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+        let more = MORE_LAYERS.get_or_init(|| {
+            std::env::var("VICTORY_AMBIENT_SPECULAR_LAYERS")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect()
+        });
+        if role == Role::Miss {
+            static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&layer) {
+                seen.push(layer);
+                tracing::info!(layer, "the reflections' miss program runs for a layer of this number (its first root constant)");
+            }
+        }
         if role == Role::Miss
-            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+            && !(layer == crate::ambient::MISS_OPAQUE
+                || (alpha_too && layer == crate::ambient::MISS_ALPHA)
+                || more.contains(&layer))
         {
             crate::ambient::note_miss(MissNote::Water);
             return false;

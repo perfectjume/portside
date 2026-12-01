@@ -193,6 +193,19 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     {
         return Some("shades reflection hits from a G-buffer nothing fills without BVH, left out");
     }
+    // `CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed` (and `_WithFar`) traces the "mixed" bins of rays
+    // through the BVH. Without one every ray misses, and the light it then gives them is the sky's, written
+    // by the program itself (not by `CS_RayMiss`, whose output the stand-in replaces): eyes glowed white
+    // indoors and sunlit floors took a white sheen (lower part of Jason's house, 2026-12-01). Bisected over
+    // the 64 programs that trace BVH rays (runs eyeG..vbMixed): with these two left out the eyes look as
+    // with ray tracing on, hair and the rest unchanged; with the "Shared" ones out instead they still glowed;
+    // with all six VBuffer traces out the hair turned grey. `VICTORY_MIXED_TRACE=1`: run them.
+    static SKIP_MIXED_TRACE: OnceLock<bool> = OnceLock::new();
+    let skip_mixed =
+        *SKIP_MIXED_TRACE.get_or_init(|| std::env::var_os("VICTORY_MIXED_TRACE").is_none_or(|v| v != "1"));
+    if skip_rt && skip_mixed && named(shaders, b"CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed") {
+        return Some("traces the mixed bins' rays without BVH (gives them the sky), left out");
+    }
     if skip_bvh_prep() && is_bvh_prep(shaders) {
         return Some("prepares or updates BVH without BVH builder, left out");
     }
@@ -208,6 +221,19 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         // unconditionally darkens characters and scenes.
         std::env::var_os("VICTORY_SKIP_RT_TRACE").is_some_and(|v| v == "1")
     });
+    // `VICTORY_LIST_RT_TRACE=1`: each pipeline whose shaders trace BVH rays is logged once (its
+    // programs' names and hashes), left out or not.
+    static LIST_RT_TRACE: OnceLock<bool> = OnceLock::new();
+    if *LIST_RT_TRACE.get_or_init(|| std::env::var_os("VICTORY_LIST_RT_TRACE").is_some_and(|v| v == "1"))
+        && uses_bvh_intersect(shaders)
+    {
+        let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+        tracing::info!(
+            shaders = %hashes.join("+"),
+            names = %program_names(shaders),
+            "a pipeline whose shaders trace BVH rays"
+        );
+    }
     if skip_trace && uses_bvh_intersect(shaders) {
         return Some("traces BVH rays without BVH, left out");
     }
@@ -224,6 +250,37 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("ray activation shader without BVH, left out");
     }
     None
+}
+
+/// The program names (`CS_...`, `PS_...`, ...) in the shaders' containers, each once.
+fn program_names(shaders: &[Arc<Shader>]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for s in shaders {
+        let c = &s.container;
+        let mut i = 0;
+        while i + 3 < c.len() {
+            let starts = matches!(c[i], b'A' | b'C' | b'D' | b'G' | b'H' | b'M' | b'P' | b'V')
+                && c[i + 1] == b'S'
+                && c[i + 2] == b'_'
+                && (i == 0 || !(c[i - 1].is_ascii_alphanumeric() || c[i - 1] == b'_'));
+            if !starts {
+                i += 1;
+                continue;
+            }
+            let end = c[i..]
+                .iter()
+                .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                .map_or(c.len(), |n| i + n);
+            if end - i > 4 {
+                let name = String::from_utf8_lossy(&c[i..end]).into_owned();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            i = end;
+        }
+    }
+    if names.is_empty() { "(none in the containers)".to_owned() } else { names.join(",") }
 }
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
