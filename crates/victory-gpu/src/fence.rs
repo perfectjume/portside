@@ -187,6 +187,26 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("an event asked for", this as usize, value);
     if event.is_null() {
+        // Who blocks (the first few times): return addresses, to find the title's code that waits
+        // (with ray tracing on, ~36 ms a frame went to such waits, 1 Dec).
+        #[cfg(windows)]
+        {
+            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if TOLD.fetch_add(1, Ordering::Relaxed) < 12 {
+                let mut frames = [std::ptr::null_mut::<c_void>(); 12];
+                // SAFETY: fills at most `frames.len()` pointers.
+                let n = unsafe {
+                    windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+                        0,
+                        frames.len() as u32,
+                        frames.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                let stack: Vec<String> = frames[..usize::from(n)].iter().map(|f| format!("{:#x}", *f as usize)).collect();
+                tracing::info!(value, stack = %stack.join(" "), "a blocking fence wait (null event): who asks");
+            }
+        }
         // With submissions sent to the card and not waited for
         // (`crate::host::late`) the signal may be behind them: they are
         // settled, which sets it.
@@ -195,6 +215,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             let _waiter = ActiveWaiterGuard::enter(fence);
             drop(waiters);
             crate::queue::before_sync();
+            crate::host::note_fence_settle("the title blocks on a fence");
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;

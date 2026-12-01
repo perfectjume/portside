@@ -6095,6 +6095,47 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Counts why a "blocking fence wait" settle was asked for (each caller names itself), and logs
+/// the counts every 200 (1 Dec: with ray tracing on, ~36 ms a frame went to these settles).
+pub(crate) fn note_fence_settle(why: &'static str) {
+    static COUNTS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+    let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    match counts.iter_mut().find(|(w, _)| *w == why) {
+        Some((_, n)) => *n += 1,
+        None => counts.push((why, 1)),
+    }
+    let total: u64 = counts.iter().map(|(_, n)| n).sum();
+    if total % 200 == 1 {
+        tracing::info!(counts = ?*counts, "fence settles asked for, by why, since the start");
+    }
+}
+
+/// Waits up to `ms` for the card to finish one more submission than it has now, then gives back
+/// the dynamic descriptor tables of what landed: for a recording thread that found the dynamic
+/// slots used up, instead of settling everything in the air (1 Dec: with ray tracing on, ~65,000
+/// slots a frame against 262,144 on a 1,000,000-view NVIDIA heap; every table past them settled
+/// the card, ~98,000 times a run). Whether one landed; false at once when none is in the air.
+/// `VICTORY_DYNAMIC_WAIT_ONE=0`: not (the settle, as before).
+pub(crate) fn wait_one_landing(ms: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DYNAMIC_WAIT_ONE").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let start = FINISHED.load(Ordering::Acquire);
+    if STARTED.load(Ordering::Acquire) <= start {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while FINISHED.load(Ordering::Acquire) == start {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    release_newly_landed();
+    true
+}
+
 /// Releases dynamic descriptor tables on newly landed flights off
 /// `victory-relay` immediately (without waiting for `bury_lag`) and moves
 /// them into `line.landed` for delayed allocator/list recycling.

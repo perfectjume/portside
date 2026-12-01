@@ -3245,6 +3245,16 @@ impl HostHeap {
         self.marks.get(index).map(|write| write != 0)
     }
 
+    /// The dynamic slots free now, of how many, and the shortest request that found no run since slots
+    /// were last given back (`u32::MAX`: none), for logs.
+    pub(crate) fn dynamic_state(&self) -> (u32, u32, u32) {
+        (
+            self.pool.free.load(Ordering::Relaxed),
+            self.dynamic,
+            self.pool.too_long.load(Ordering::Relaxed),
+        )
+    }
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {

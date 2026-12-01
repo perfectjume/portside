@@ -395,6 +395,29 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             first_points_at = format_args!("{first:x?}"),
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
+        // `VICTORY_UNKNOWN_PIPELINE_DUMP=<folder>`: the description's words, and the bytes of each
+        // (address, size) pair after its first word that looks like one (size 1..1 MiB), as files
+        // `<slot>-<call>-desc.bin` and `<slot>-<call>-<pair>-<address>.bin`, to learn the format.
+        #[cfg(windows)]
+        if let Some(dir) = std::env::var_os("VICTORY_UNKNOWN_PIPELINE_DUMP")
+            && let Some(words) = &description
+        {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let stem = format!("{SLOT:#x}-{calls}");
+            let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(dir.join(format!("{stem}-desc.bin")), &raw);
+            for (i, pair) in words[1..].chunks(2).enumerate() {
+                let [at, size] = [pair[0], pair.get(1).copied().unwrap_or(0)];
+                if at == 0 || size == 0 || size > 1 << 20 {
+                    continue;
+                }
+                let mut bytes = vec![0u8; size as usize];
+                if crate::host::read_into(at as *const u8, &mut bytes) {
+                    let _ = std::fs::write(dir.join(format!("{stem}-{i}-{at:x}.bin")), &bytes);
+                }
+            }
+        }
     }
     E_NOTIMPL
 }

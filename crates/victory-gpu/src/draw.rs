@@ -2401,7 +2401,33 @@ impl State {
             && let Some(first) = host.dynamic(n)
         {
             (first, n)
+        } else if let Some(found) = {
+            // First wait for the card to finish one submission at a time (its tables come back),
+            // a few times; only then settle everything ([`crate::host::wait_one_landing`]).
+            let mut found = None;
+            for _ in 0..8 {
+                if !crate::host::wait_one_landing(50) {
+                    break;
+                }
+                if let Some(first) = host.dynamic(want) {
+                    found = Some((first, want));
+                    break;
+                }
+                if want > n
+                    && let Some(first) = host.dynamic(n)
+                {
+                    found = Some((first, n));
+                    break;
+                }
+            }
+            if found.is_some() {
+                crate::host::note_fence_settle("dynamic slots ran out: one landing was enough");
+            }
+            found
+        } {
+            found
         } else {
+            crate::host::note_fence_settle("dynamic descriptor slots ran out");
             crate::host::settle_for_fence();
             if let Some(first) = host.dynamic(want) {
                 (first, want)
@@ -2410,6 +2436,16 @@ impl State {
             {
                 (first, n)
             } else {
+                crate::host::note_fence_settle("no room even after the settle: the table is not made");
+                {
+                    use std::sync::atomic::{AtomicU32, Ordering as O};
+                    static TOLD: AtomicU32 = AtomicU32::new(0);
+                    let told = TOLD.fetch_add(1, O::Relaxed);
+                    if told < 20 || told % 500 == 0 {
+                        let (free, of, too_long) = host.dynamic_state();
+                        tracing::warn!(n, want, free, of, too_long, told, "a table found no room in the dynamic slots even after a settle");
+                    }
+                }
                 return None;
             }
         };
@@ -4568,6 +4604,7 @@ impl State {
             let need_settle = host.needs_gpu_settle_for_bake();
             if need_settle {
                 settled = true;
+                crate::host::note_fence_settle("bake flush");
                 crate::host::settle_for_fence();
             }
             flipped += host.texture_views_remade();
@@ -4970,6 +5007,7 @@ impl State {
                     gpu.execute_sync_internal(bake_list);
                     bake_list.reset();
                 } else if !sync.publish.is_empty() {
+                    crate::host::note_fence_settle("bake sources published");
                     crate::host::settle_for_fence();
                 }
                 for (index, handle, key) in sync.publish {
@@ -7093,6 +7131,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            note_fresh_table(n, group.has_cbv, selected.len(), group.indexed.len(), self.pipeline as usize);
             let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
@@ -8577,6 +8616,53 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+/// Counts the tables made afresh in dynamic slots and their sizes, and logs every 5 s: how many,
+/// how many slots, the largest with what they hold (1 Dec: with ray tracing on the dynamic slots
+/// ran out ~98,000 times in a run, each a settle of the card).
+fn note_fresh_table(n: u32, has_cbv: bool, picked: usize, indexed: usize, pipeline: usize) {
+    use std::sync::Mutex;
+    struct Tally {
+        since: Option<std::time::Instant>,
+        tables: u64,
+        slots: u64,
+        frames: u64,
+        biggest: Vec<(u32, bool, usize, usize, usize)>,
+    }
+    static TALLY: Mutex<Tally> =
+        Mutex::new(Tally { since: None, tables: 0, slots: 0, frames: 0, biggest: Vec::new() });
+    let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let frame = crate::frame::current();
+    let since = *t.since.get_or_insert(now);
+    if t.frames == 0 {
+        t.frames = frame;
+    }
+    t.tables += 1;
+    t.slots += u64::from(n);
+    if t.biggest.len() < 8 || t.biggest.last().is_some_and(|b| b.0 < n) {
+        if !t.biggest.iter().any(|b| b.4 == pipeline && b.0 == n) {
+            t.biggest.push((n, has_cbv, picked, indexed, pipeline));
+            t.biggest.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            t.biggest.truncate(8);
+        }
+    }
+    if now.duration_since(since).as_secs() >= 5 {
+        let frames = frame.saturating_sub(t.frames).max(1) as f64;
+        let biggest: Vec<String> = t
+            .biggest
+            .iter()
+            .map(|(n, cbv, picked, indexed, p)| format!("{n} slots (cbv {cbv}, {picked} picked of {indexed} indexed, pipeline {p:#x})"))
+            .collect();
+        tracing::info!(
+            "tables made afresh in dynamic slots: {:.0} a frame, {:.0} slots a frame; the largest: {}",
+            t.tables as f64 / frames,
+            t.slots as f64 / frames,
+            biggest.join("; ")
+        );
+        *t = Tally { since: Some(now), tables: 0, slots: 0, frames: frame, biggest: Vec::new() };
+    }
 }
 
 /// Whether a table a list reads again, with nothing changed in the list

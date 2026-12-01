@@ -631,9 +631,19 @@ impl Player {
             *at = Instant::now();
         };
         let mut at = Instant::now();
+        // Which step lost the device, when one did (a later call only says it is gone).
+        let lost = |player: &Self, after: &str| -> Result<()> {
+            // SAFETY: a plain query.
+            match unsafe { player.device.GetDeviceRemovedReason() } {
+                Ok(()) => Ok(()),
+                Err(e) => anyhow::bail!("the device was lost while {after}: {e}"),
+            }
+        };
         player.make_resources(options.buffers, &options.only_buffers).context("creating replay resources")?;
+        lost(&player, "creating the resources")?;
         step("resources", &mut at);
         player.make_pipelines(options.shaders.as_deref()).context("creating replay pipelines")?;
+        lost(&player, "creating the pipelines")?;
         step("pipelines", &mut at);
         player.make_descriptors().context("creating replay descriptor heaps")?;
         step("descriptors", &mut at);
@@ -1118,7 +1128,18 @@ impl Player {
                         .as_ptr()
                         .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
                         .read_unaligned();
-                    self.device.CreateShaderResourceView(res, Some(&d), at);
+                    // The host makes R32 textures castable to R9G9B9E5 (`CreateCommittedResource3`,
+                    // `crate::resource` `castable_r9g9b9e5`); the capture does not keep the castable
+                    // formats, and such a view of the replay's own texture lost the device (rt capture
+                    // of 1 Dec, heap 152 view 64). A null view of the same shape stands for it: the
+                    // timing holds, the picture misses that light.
+                    let cast_lost = d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+                        && res.is_some_and(|r| r.GetDesc().Format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+                    if cast_lost {
+                        self.device.CreateShaderResourceView(None, Some(&d), at);
+                    } else {
+                        self.device.CreateShaderResourceView(res, Some(&d), at);
+                    }
                 }
                 (slot::SRV, false) if res.is_some() => {
                     self.device.CreateShaderResourceView(res, None, at)
@@ -1263,6 +1284,10 @@ impl Player {
                 }
                 for (first, n, s) in &h.runs {
                     self.view(s, at(*first), sampler);
+                    // Which view lost the device, when one does (checked only while it is still there).
+                    if self.device.GetDeviceRemovedReason().is_err() {
+                        anyhow::bail!("the device was lost making view {first} of heap {} ({n} slots alike): {s:?}", h.id);
+                    }
                     for i in 1..*n {
                         self.device
                             .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
