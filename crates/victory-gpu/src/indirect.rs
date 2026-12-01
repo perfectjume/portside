@@ -461,7 +461,7 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// indirect counts. So does an NVIDIA card ([`wide_card`]): on an RTX 4080
 /// (driver 617.42) every group of 65,536 to 2^20 in x, and of 100,000 x 2,
 /// ran once under its own number (`any_card_runs_wide_indirect_dispatches`,
-/// 2 Dec 2026). Held at 65,535 there, the first list lost the lowest tiles
+/// 1 Dec 2026). Held at 65,535 there, the first list lost the lowest tiles
 /// of the picture with ray tracing on: a band of stale light over the lower
 /// screen. Other cards stay at 65,535.
 fn widest(wide: bool) -> u32 {
