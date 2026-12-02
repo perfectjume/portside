@@ -429,9 +429,17 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // Ray tracing (the menu's RAY TRACING is VICTORY_BVH_BUILDER) brings what it needs unless given:
     // the structure builder runs only with the first-lane shortcut (3 of its 53 programs are not
     // translated without it, and then the builder stays off), and the reflections' stand-in for
-    // rays that found nothing keeps indoor misses from the sky's light (eyes glowed white).
+    // rays that found nothing keeps indoor misses from the sky's light (eyes glowed white). The
+    // builder's lost stores are noted, so their pages get copies (otherwise the same structures
+    // lost their updates frame after frame), and instances boxed over all of space are missed
+    // (they named memory with no structure in it, every ray walked them: runs fell to 2-5 fps).
     if s.get("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
-        for (k, v) in [("VICTORY_FIRSTLANE_OWN", "1"), ("VICTORY_AMBIENT_RT_MISS", "1")] {
+        for (k, v) in [
+            ("VICTORY_FIRSTLANE_OWN", "1"),
+            ("VICTORY_AMBIENT_RT_MISS", "1"),
+            ("VICTORY_NOTE_STORES", "1"),
+            ("VICTORY_BVH_CULL_HUGE", "1"),
+        ] {
             s.entry(k.to_owned()).or_insert_with(|| v.to_owned());
         }
     }
@@ -1197,6 +1205,8 @@ mod tests {
         let (s, _) = settings(&options(), &parse_menu("VICTORY_BVH_BUILDER=1\r\n"), Some(Path::new("x")));
         assert_eq!(get(&s, "VICTORY_FIRSTLANE_OWN").as_deref(), Some("1"));
         assert_eq!(get(&s, "VICTORY_AMBIENT_RT_MISS").as_deref(), Some("1"));
+        assert_eq!(get(&s, "VICTORY_NOTE_STORES").as_deref(), Some("1"));
+        assert_eq!(get(&s, "VICTORY_BVH_CULL_HUGE").as_deref(), Some("1"));
         // off (as the menu saves it): neither
         let (s, _) = settings(&options(), &parse_menu("VICTORY_BVH_BUILDER=\r\n"), Some(Path::new("x")));
         assert_eq!((get(&s, "VICTORY_FIRSTLANE_OWN"), get(&s, "VICTORY_AMBIENT_RT_MISS")), (None, None));
