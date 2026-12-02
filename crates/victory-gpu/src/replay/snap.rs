@@ -680,13 +680,19 @@ impl Capture {
                 size,
                 kept: vec![0; size],
             });
-            // (`VICTORY_RECORD_WINDOWS=1`: the host's windows of title memory
-            // count as read by every submission. Programs reach them by
-            // address through the memory directory, which no recorded
-            // command names: the ray-tracing structures the node test walks
-            // were missing from captures, and replays of them hung.)
-            if record_windows() && lock(&r.names).get(&res.id).is_some_and(|n| n.starts_with("title memory 0x")) {
-                self.viewed.insert(res.id);
+        }
+        // (`VICTORY_RECORD_WINDOWS=1`: the host's windows of title memory
+        // count as read by every submission. Programs reach them by address
+        // through the memory directory, which no recorded command names: the
+        // ray-tracing structures the node test walks were missing from
+        // captures, and replays of them hung. Looked at every time: a window
+        // is named after it is made.)
+        if record_windows() {
+            let names = lock(&r.names);
+            for b in &self.buffers {
+                if names.get(&b.id).is_some_and(|n| n.starts_with("title memory 0x")) {
+                    self.viewed.insert(b.id);
+                }
             }
         }
         Ok(())

@@ -118,10 +118,20 @@ pub fn bvh(folder: &Path, text: &str) -> Result<Vec<String>> {
         None => (hex(text).context("--bvh: the address")?, None),
     };
     let mut out = vec![format!(
-        "{} pieces of title memory in the capture ({} of them changes found at submissions)",
+        "{} pieces of title memory in the capture ({} of them changes found at submissions: {} of windows, {} of buffers; {} start contents of windows)",
         memory.pieces.len(),
-        memory.pieces.iter().filter(|p| p.delta).count()
+        memory.pieces.iter().filter(|p| p.delta).count(),
+        memory.pieces.iter().filter(|p| p.delta && !p.buffer).count(),
+        memory.pieces.iter().filter(|p| p.delta && p.buffer).count(),
+        memory.pieces.iter().filter(|p| !p.delta && !p.buffer).count()
     )];
+    let windows = frame.resources.iter().filter(|r| r.name.starts_with("title memory 0x")).count();
+    let upload = frame
+        .resources
+        .iter()
+        .filter(|r| r.name.starts_with("title memory 0x") && matches!(&r.place, crate::replay::wire::Place::Committed { props, .. } if props.kind == 5))
+        .count();
+    out.push(format!("windows of title memory: {windows}, {upload} of them in card memory the CPU sees (heap kind 5)"));
     let Some(root) = root else {
         for r in &frame.resources {
             if let Some((at, size, _)) = named_range(&r.name)
@@ -129,7 +139,28 @@ pub fn bvh(folder: &Path, text: &str) -> Result<Vec<String>> {
                 && base < at + size
             {
                 let has = frame.contents.iter().filter(|c| c.res == r.id).count();
-                out.push(format!("covered by #{} '{}' idle {} late {} with {has} contents records", r.id, r.name, r.idle, r.late));
+                let mut changes: Vec<(u64, u64)> = frame
+                    .submits
+                    .iter()
+                    .flat_map(|s| s.deltas.iter())
+                    .filter(|d| d.res == r.id)
+                    .map(|d| (at + d.at, d.len))
+                    .collect();
+                changes.sort_unstable();
+                changes.dedup();
+                let near: Vec<String> = changes
+                    .iter()
+                    .filter(|(a, l)| a + l + 0x10000 > base && *a < base + 0x10000)
+                    .take(12)
+                    .map(|(a, l)| format!("{a:#x}+{l:#x}"))
+                    .collect();
+                out.push(format!(
+                    "  its changes found at submissions: {} ({} bytes), within 64 KiB of the address: {}",
+                    changes.len(),
+                    changes.iter().map(|c| c.1).sum::<u64>(),
+                    near.join(" ")
+                ));
+                out.push(format!("covered by #{} '{}' idle {} late {} place {:?} with {has} contents records", r.id, r.name, r.idle, r.late, r.place));
             }
         }
         for row in 0..16u64 {
