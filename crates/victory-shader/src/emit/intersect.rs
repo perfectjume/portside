@@ -47,10 +47,22 @@ fn second_look() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SECOND_LOOK").is_some_and(|v| v == "1"))
 }
 
-/// `VICTORY_BVH_CULL_HUGE=1`: instances whose box reaches past 1e30 are missed.
+/// `VICTORY_BVH_CULL_HUGE=1`: instances whose box reaches past [`cull_limit`] are missed.
 fn cull_huge() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_CULL_HUGE").is_some_and(|v| v == "1"))
+}
+
+/// How far from the origin an instance's box may reach and still be walked
+/// (`VICTORY_BVH_CULL_AT`, metres; 1e6). In the lower house the title's own
+/// instances reach 1e4 at most; besides those boxed over all of space there
+/// were a few at 1e6 to 1e24, and a run with the cull at 1e30 still fell to
+/// 3.6 fps once (2 Dec).
+fn cull_limit() -> f32 {
+    static AT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        std::env::var("VICTORY_BVH_CULL_AT").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v >= 1e5).unwrap_or(1e6)
+    })
 }
 
 /// Where the instruction's node is.
@@ -480,7 +492,7 @@ impl<'a> Lower<'a> {
             let hit = self.s.m.bin(c, Bin::And, hit, on);
             let child = self.s.m.cmp(c, pred::NE, children[n], none);
             let hit = self.s.m.bin(c, Bin::And, hit, child);
-            // An instance whose box reaches past 1e30 anywhere is missed
+            // An instance whose box reaches past 1e6 (`cull_limit`) anywhere is missed
             // (`VICTORY_BVH_CULL_HUGE=1`): the top-level structures held
             // instances boxed over all of space (+-3.4e38), nearly all of them
             // naming memory with no structure in it, and every ray walked those.
@@ -488,7 +500,7 @@ impl<'a> Lower<'a> {
                 let (k7, k6) = (self.s.m.i32(7), self.s.m.i32(6));
                 let kind = self.s.m.bin(c, Bin::And, children[n], k7);
                 let instance = self.s.m.cmp(c, pred::EQ, kind, k6);
-                let limit = self.s.m.f32(1e30f32.to_bits());
+                let limit = self.s.m.f32(cull_limit().to_bits());
                 let mut huge = self.s.m.bool(false);
                 for &v in bx {
                     // (DXIL opcode 6: FAbs.)
