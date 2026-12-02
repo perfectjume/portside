@@ -6835,6 +6835,18 @@ impl<'a> Lower<'a> {
         // every node of every ray would be most of what a trace does.
         let zero = k(self, 0);
         let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
+        // (`VICTORY_NOTE_STORES=1`: a store's page is noted too where the
+        // store is dropped, bit 31 for a page without a copy, bit 30 for one
+        // closed to stores: `crate::memory` counts them.)
+        let mut noted = page;
+        if store && super::note_stores() {
+            let closed = self.s.m.cmp(c, pred::SLT, number, zero);
+            let dropped = self.s.m.bin(c, Bin::Or, missing, closed);
+            let (lost, shut) = (k(self, 0x8000_0000), k(self, 0x4000_0000));
+            let flag = self.s.m.select(c, closed, shut, lost);
+            noted = self.s.m.bin(c, Bin::Or, page, flag);
+            missing = dropped;
+        }
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
@@ -6855,7 +6867,7 @@ impl<'a> Lower<'a> {
             Attr::NoUnwind,
             void,
             140,
-            &[faults, place, iu, page, iu, iu, iu, mask, align],
+            &[faults, place, iu, noted, iu, iu, iu, mask, align],
         );
         self.end_guarded(noting, &[]);
         let c = self.cur;
