@@ -3116,9 +3116,13 @@ impl State {
     /// slot `slot` starts at, 0 without one.
     fn view_address(&self, compute: bool, slot: u8, dword: u32) -> u64 {
         match self.roots_ref(compute).get(usize::from(slot)) {
-            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
-                .and_then(|view| crate::descriptor::host::view_address(&view))
-                .unwrap_or(0),
+            Some(&Root::Table(table)) => {
+                let address = crate::descriptor::view(table + u64::from(dword) * 4)
+                    .and_then(|view| crate::descriptor::host::view_address(&view))
+                    .unwrap_or(0);
+                log_view_address(table, dword, address);
+                address
+            }
             _ => 0,
         }
     }
@@ -9139,6 +9143,29 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
         Some(budget) if budget >= 20 * GIB => 384 * MIB,
         Some(budget) if budget > 12 * GIB => 256 * MIB,
         _ => 192 * MIB,
+    }
+}
+
+/// `VICTORY_LOG_VIEW_ADDRESS=1`: each new title address a shader is given for the view at `dword`
+/// of the console's descriptor table at `table` (`USER_VIEW_ADDRESS`), with the frame, up to 20,000
+/// of them. The ray-tracing traversal takes its top-level structure's address this way, from
+/// descriptor memory a capture does not hold: this is where a capture's structure is found.
+fn log_view_address(table: u64, dword: u32, address: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LOG_VIEW_ADDRESS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(u64, u32, u64)>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(std::collections::HashSet::new);
+    if seen.len() < 20_000 && seen.insert((table, dword, address)) {
+        tracing::info!(
+            table = format!("{table:#x}"),
+            dword,
+            address = format!("{address:#x}"),
+            frame = crate::frame::current(),
+            "a view's title address given to a shader"
+        );
     }
 }
 
