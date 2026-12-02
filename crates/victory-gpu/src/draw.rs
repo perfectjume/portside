@@ -5917,7 +5917,7 @@ impl State {
         self.buffers_written(true);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.ambient_role()
-            && crate::ambient::on()
+            && crate::ambient::on_for(role)
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
@@ -7748,7 +7748,7 @@ impl State {
         let single = max == 1 && count.is_none();
         let is_miss_ambient = compute
             && p.ambient_role() == Some(crate::ambient::Role::Miss)
-            && crate::ambient::on();
+            && crate::ambient::on_for(crate::ambient::Role::Miss);
         let alone = p.is_builder()
             || (kind == MESH && mesh_test() == 2)
             || (!compute && self.is_bake_draw(p))
@@ -8357,7 +8357,7 @@ impl State {
         if compute
             && !joined
             && let Some(role @ crate::ambient::Role::Miss) = p.ambient_role()
-            && crate::ambient::on()
+            && crate::ambient::on_for(role)
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {

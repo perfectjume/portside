@@ -138,6 +138,22 @@ pub(crate) fn on() -> bool {
     (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
 }
 
+/// [`on`] for one program's part. With the structure builder running, `VICTORY_AMBIENT_RT_MISS=1`
+/// (set by the launcher with ray tracing on) keeps the reflections' stand-in for rays that found
+/// nothing ([`Role::Miss`], with the [`Role::Radiance`] it reads): indoors those rays otherwise
+/// take the sky's light (eyes glowed white with ray tracing on, 1 Dec), while the traced diffuse
+/// light and shadows stay the title's. Without the builder: [`on`].
+pub(crate) fn on_for(role: Role) -> bool {
+    if on() {
+        return true;
+    }
+    static RT_MISS: OnceLock<bool> = OnceLock::new();
+    matches!(role, Role::Miss | Role::Radiance)
+        && specular().is_some()
+        && crate::pipeline::builder_runs()
+        && *RT_MISS.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_RT_MISS").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
 /// nothing take `share` of the estimate along the reflected direction
 /// instead of the sky's light; `sky` (0 to 1, 0 if not given) of them stays
