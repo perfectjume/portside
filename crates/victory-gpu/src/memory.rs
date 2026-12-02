@@ -693,6 +693,7 @@ impl Memory {
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
         let mut pages = Vec::new();
+        let (mut dropped, mut closed) = (Vec::new(), Vec::new());
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
             // a number missed now is written again next frame.
@@ -700,10 +701,20 @@ impl Memory {
             // SAFETY: as above.
             let page = unsafe { at.read_volatile() };
             if page != 0 {
-                pages.push(u64::from(page));
+                // (`VICTORY_NOTE_STORES=1`: bit 31 a store dropped for want of a
+                // copy, bit 30 one dropped by a page closed to stores.)
+                match page >> 30 {
+                    2 => dropped.push(u64::from(page & 0x3FFF_FFFF)),
+                    1 => closed.push(u64::from(page & 0x3FFF_FFFF)),
+                    _ => {}
+                }
+                pages.push(u64::from(page & 0x3FFF_FFFF));
                 // SAFETY: as above.
                 unsafe { at.write_volatile(0) };
             }
+        }
+        if !dropped.is_empty() || !closed.is_empty() {
+            note_dropped_stores(self.frame, &dropped, &closed);
         }
         if pages.is_empty() {
             return;
@@ -875,6 +886,36 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
         }
     }
     asked
+}
+
+/// Stores by address that were dropped in a frame (`VICTORY_NOTE_STORES=1`): to
+/// pages without a copy (`dropped`) and to pages closed to stores (`closed`),
+/// one entry per page and place. Said every time for the first 50 frames with
+/// any, then every 100th.
+fn note_dropped_stores(frame: u64, dropped: &[u64], closed: &[u64]) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let all = [
+        ALL[0].fetch_add(dropped.len() as u64, Relaxed) + dropped.len() as u64,
+        ALL[1].fetch_add(closed.len() as u64, Relaxed) + closed.len() as u64,
+    ];
+    let n = FRAMES.fetch_add(1, Relaxed);
+    if n < 50 || n.is_multiple_of(100) {
+        let some = |v: &[u64]| -> Vec<String> {
+            v.iter().step_by(v.len().div_ceil(8).max(1)).map(|&p| format!("{:#x}", p * PAGE)).collect()
+        };
+        tracing::warn!(
+            frame,
+            without_copy = dropped.len(),
+            closed = closed.len(),
+            all_without_copy = all[0],
+            all_closed = all[1],
+            some_without = ?some(dropped),
+            some_closed = ?some(closed),
+            "title memory by address: stores dropped"
+        );
+    }
 }
 
 /// [`fill`] of a page stores by address do not reach.

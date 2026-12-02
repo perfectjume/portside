@@ -338,6 +338,13 @@ thread_local! {
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
+/// `VICTORY_NOTE_STORES=1`: stores by address that are dropped (a page
+/// without a copy, or one closed to stores) note their page with a flag.
+pub(crate) fn note_stores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NOTE_STORES").is_some_and(|v| v == "1"))
+}
+
 pub fn shader_opt() -> u32 {
     #[cfg(test)]
     if let Some(passes) = SHADER_OPT_FOR_TESTS.with(std::cell::Cell::get) {
