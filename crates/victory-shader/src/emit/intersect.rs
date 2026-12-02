@@ -47,6 +47,12 @@ fn second_look() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SECOND_LOOK").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_BVH_CULL_HUGE=1`: instances whose box reaches past 1e30 are missed.
+fn cull_huge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_CULL_HUGE").is_some_and(|v| v == "1"))
+}
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -474,6 +480,29 @@ impl<'a> Lower<'a> {
             let hit = self.s.m.bin(c, Bin::And, hit, on);
             let child = self.s.m.cmp(c, pred::NE, children[n], none);
             let hit = self.s.m.bin(c, Bin::And, hit, child);
+            // An instance whose box reaches past 1e30 anywhere is missed
+            // (`VICTORY_BVH_CULL_HUGE=1`): the top-level structures held
+            // instances boxed over all of space (+-3.4e38), nearly all of them
+            // naming memory with no structure in it, and every ray walked those.
+            let hit = if cull_huge() {
+                let (k7, k6) = (self.s.m.i32(7), self.s.m.i32(6));
+                let kind = self.s.m.bin(c, Bin::And, children[n], k7);
+                let instance = self.s.m.cmp(c, pred::EQ, kind, k6);
+                let limit = self.s.m.f32(1e30f32.to_bits());
+                let mut huge = self.s.m.bool(false);
+                for &v in bx {
+                    // (DXIL opcode 6: FAbs.)
+                    let a = self.unary(6, v);
+                    let past = self.s.m.cmp(c, pred::OGT, a, limit);
+                    huge = self.s.m.bin(c, Bin::Or, huge, past);
+                }
+                let culled = self.s.m.bin(c, Bin::And, instance, huge);
+                let on = self.s.m.bool(true);
+                let keep = self.s.m.bin(c, Bin::Xor, culled, on);
+                self.s.m.bin(c, Bin::And, hit, keep)
+            } else {
+                hit
+            };
             let hit = match there {
                 Some(there) => self.s.m.bin(c, Bin::And, hit, there[n]),
                 None => hit,

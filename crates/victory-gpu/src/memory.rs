@@ -565,6 +565,14 @@ impl Memory {
             if !stale {
                 continue;
             }
+            // (`VICTORY_MEMORY_NO_REBRING=1`: a page taken once is not taken from
+            // title memory again: the merge puts every dword that differs from
+            // title memory into the copy, which is what the builder wrote there
+            // as well as what the CPU changed.)
+            if held.taken != 0 && no_rebring() {
+                held.taken = now.max(1);
+                continue;
+            }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
@@ -939,6 +947,12 @@ fn const_ahead() -> u64 {
     })
 }
 
+/// `VICTORY_MEMORY_NO_REBRING=1`: see [`Memory::bring`].
+fn no_rebring() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_NO_REBRING").is_some_and(|v| v == "1"))
+}
+
 /// Whether a page a store was lost to gets a copy beyond the limits for reads
 /// (`VICTORY_STORE_PAGES=0`: no). Needs the stores' notes (`VICTORY_NOTE_STORES`).
 fn store_pages() -> bool {
@@ -952,6 +966,21 @@ fn store_pages() -> bool {
 /// any, then every 100th.
 fn note_dropped_stores(frame: u64, dropped: &[u64], closed: &[u64]) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    // (`VICTORY_DROPPED_FILE=<file>`: every page, one line each: frame, page, n or c.)
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    if let Some(file) = FILE.get_or_init(|| {
+        std::env::var_os("VICTORY_DROPPED_FILE").and_then(|f| std::fs::File::create(f).ok()).map(std::sync::Mutex::new)
+    }) {
+        use std::io::Write;
+        let mut text = String::new();
+        for &p in dropped {
+            text += &format!("{frame} {:#x} n\n", p * PAGE);
+        }
+        for &p in closed {
+            text += &format!("{frame} {:#x} c\n", p * PAGE);
+        }
+        let _ = file.lock().unwrap_or_else(|e| e.into_inner()).write_all(text.as_bytes());
+    }
     static FRAMES: AtomicU64 = AtomicU64::new(0);
     static ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let all = [
@@ -1079,12 +1108,22 @@ pub(crate) fn ready(
             && c >= 0x1_0000
         {
             let at = u64::from(c) | u64::from(high) << 32;
+            #[cfg(feature = "diagnostics")]
+            if builds {
+                let n = m.dump.consts.entry(at).or_insert((frame, frame, 0));
+                (n.1, n.2) = (frame, n.2 + 1);
+            }
             if named(1, at) {
                 m.ready(at, ahead);
             }
         }
         if builds && (0x0100_0000..0x2000_0000).contains(&c) {
             let at = u64::from(c) << 8;
+            #[cfg(feature = "diagnostics")]
+            {
+                let n = m.dump.consts.entry(at).or_insert((frame, frame, 0));
+                (n.1, n.2) = (frame, n.2 + 1);
+            }
             if named(1, at) {
                 m.ready(at, ahead);
             }
@@ -1092,6 +1131,11 @@ pub(crate) fn ready(
     }
     let mut came = [held(m) - before, 0, 0, 0];
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+        #[cfg(feature = "diagnostics")]
+        if builds {
+            let n = m.dump.views.entry(at).or_insert((frame, frame, 0));
+            (n.1, n.2) = (frame, n.2 + 1);
+        }
         // (Several structures to a page.)
         let mut packed = false;
         if builds
@@ -1314,8 +1358,15 @@ mod dump {
         /// Views the builder was given to write outside buffers: the first
         /// and the last frame, how often.
         pub(super) built: std::collections::BTreeMap<u64, (u64, u64, u64)>,
+        /// Addresses in the builder's constants (the frame first and last named, how often).
+        pub(super) consts: std::collections::BTreeMap<u64, (u64, u64, u64)>,
+        /// Root views of the builder's dispatches, written or not.
+        pub(super) views: std::collections::BTreeMap<u64, (u64, u64, u64)>,
         /// The frame it is written at, and the copies.
         due: Option<(u64, Vec<(ID3D12Resource, usize)>)>,
+        /// Title memory as the CPU had it when the copies were recorded, laid
+        /// out as the arenas are (`title-<n>.bin`).
+        titles: Vec<Vec<u8>>,
         done: bool,
     }
 
@@ -1365,6 +1416,12 @@ mod dump {
                 for (a, (first, last, n)) in &self.dump.built {
                     text += &format!("built {a:#x} {first} {last} {n}\n");
                 }
+                for (a, (first, last, n)) in &self.dump.consts {
+                    text += &format!("const {a:#x} {first} {last} {n}\n");
+                }
+                for (a, (first, last, n)) in &self.dump.views {
+                    text += &format!("view {a:#x} {first} {last} {n}\n");
+                }
                 for (a, p) in &self.packed {
                     text += &format!("packed {a:#x} {} {}\n", p.len, p.frame);
                 }
@@ -1380,6 +1437,9 @@ mod dump {
                     // frames ago.
                     let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, ARENA as usize) };
                     let _ = std::fs::write(folder.join(format!("arena-{n}.bin")), bytes);
+                }
+                for (n, title) in std::mem::take(&mut self.dump.titles).into_iter().enumerate() {
+                    let _ = std::fs::write(folder.join(format!("title-{n}.bin")), title);
                 }
                 tracing::info!(arenas = copies.len(), "title memory by address: the arenas are written out");
                 return;
@@ -1403,6 +1463,16 @@ mod dump {
                 list.keep(&to);
                 copies.push((to, data as usize));
             }
+            // What the CPU side holds now, page by page, where the arenas hold it.
+            let mut titles: Vec<Vec<u8>> = self.arenas.iter().map(|_| vec![0u8; ARENA as usize]).collect();
+            for (&page, held) in &self.pages {
+                let Some(arena) = self.arenas.iter().position(|a| a.0 == held.copy) else { continue };
+                let at = held.at - self.arenas[arena].1;
+                if at + PAGE as usize <= ARENA as usize {
+                    crate::host::copy_mapped(titles[arena][at..].as_mut_ptr(), (page * PAGE) as *const u8, PAGE as usize, false);
+                }
+            }
+            self.dump.titles = titles;
             self.dump.due = Some((self.frame + 12, copies));
         }
     }
