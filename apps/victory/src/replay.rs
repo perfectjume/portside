@@ -143,6 +143,11 @@ pub(crate) struct Replay {
     /// capture's `shaders` folder.
     #[arg(long)]
     dump: Option<String>,
+    /// Only read a ray-tracing structure in the capture's title memory, on
+    /// the CPU: `<address>` shows its first 256 bytes, `<address>@<root
+    /// pointer>` walks its tree (hexadecimal).
+    #[arg(long)]
+    bvh: Option<String>,
     /// Only write the frame's buffers and the commands of these lists (`3..7`).
     #[arg(long)]
     listing: Option<String>,
@@ -236,6 +241,12 @@ fn pair(text: &str, by: char) -> Option<(u32, u32)> {
 pub(crate) fn run(r: Replay) -> Result<()> {
     if let Some(text) = &r.dump {
         for line in play::dump(&r.folder, text)? {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    if let Some(text) = &r.bvh {
+        for line in play::bvhwalk::bvh(&r.folder, text)? {
             println!("{line}");
         }
         return Ok(());

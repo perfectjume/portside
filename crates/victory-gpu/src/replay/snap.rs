@@ -188,6 +188,13 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
     drop(finished);
 }
 
+/// Whether the host's windows of title memory go into captures whole
+/// (`VICTORY_RECORD_WINDOWS=1`; see `Capture::new_buffers`).
+fn record_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORD_WINDOWS").is_some_and(|v| v == "1"))
+}
+
 /// What a submission reads of buffers, by id: parts of them (copied from),
 /// or all (read some other way).
 #[derive(Default)]
@@ -673,6 +680,14 @@ impl Capture {
                 size,
                 kept: vec![0; size],
             });
+            // (`VICTORY_RECORD_WINDOWS=1`: the host's windows of title memory
+            // count as read by every submission. Programs reach them by
+            // address through the memory directory, which no recorded
+            // command names: the ray-tracing structures the node test walks
+            // were missing from captures, and replays of them hung.)
+            if record_windows() && lock(&r.names).get(&res.id).is_some_and(|n| n.starts_with("title memory 0x")) {
+                self.viewed.insert(res.id);
+            }
         }
         Ok(())
     }
