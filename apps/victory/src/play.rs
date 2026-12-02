@@ -426,6 +426,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    // Ray tracing (the menu's RAY TRACING is VICTORY_BVH_BUILDER) brings what it needs unless given:
+    // the structure builder runs only with the first-lane shortcut (3 of its 53 programs are not
+    // translated without it, and then the builder stays off), and the reflections' stand-in for
+    // rays that found nothing keeps indoor misses from the sky's light (eyes glowed white).
+    if s.get("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+        for (k, v) in [("VICTORY_FIRSTLANE_OWN", "1"), ("VICTORY_AMBIENT_RT_MISS", "1")] {
+            s.entry(k.to_owned()).or_insert_with(|| v.to_owned());
+        }
+    }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
@@ -1180,6 +1189,20 @@ mod tests {
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
         assert_eq!(get("VICTORY_BVH_BUILDER"), None);
         assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("6"));
+    }
+
+    #[test]
+    fn ray_tracing_brings_what_it_needs() {
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_BVH_BUILDER=1\r\n"), Some(Path::new("x")));
+        assert_eq!(get(&s, "VICTORY_FIRSTLANE_OWN").as_deref(), Some("1"));
+        assert_eq!(get(&s, "VICTORY_AMBIENT_RT_MISS").as_deref(), Some("1"));
+        // off (as the menu saves it): neither
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_BVH_BUILDER=\r\n"), Some(Path::new("x")));
+        assert_eq!((get(&s, "VICTORY_FIRSTLANE_OWN"), get(&s, "VICTORY_AMBIENT_RT_MISS")), (None, None));
+        // what is given stays
+        let (s, _) = settings(&options(), &parse_menu("VICTORY_BVH_BUILDER=1\r\nVICTORY_AMBIENT_RT_MISS=0\r\n"), Some(Path::new("x")));
+        assert_eq!(get(&s, "VICTORY_AMBIENT_RT_MISS").as_deref(), Some("0"));
     }
 
     #[test]

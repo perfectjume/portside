@@ -139,9 +139,10 @@ pub(crate) fn on() -> bool {
 }
 
 /// [`on`] for one program's part. With the structure builder running, `VICTORY_AMBIENT_RT_MISS=1`
-/// keeps the reflections' stand-in for rays that found nothing ([`Role::Miss`], with the
-/// [`Role::Radiance`] it reads): indoors those rays otherwise take the sky's light (eyes glowed
-/// white with ray tracing on, 1 Dec), while the traced diffuse light and shadows stay the title's.
+/// (set by the launcher with ray tracing on) keeps the reflections' stand-in for rays that found
+/// nothing ([`Role::Miss`], with the [`Role::Radiance`] it reads): indoors those rays otherwise
+/// take the sky's light (eyes glowed white with ray tracing on, 1 Dec), while the traced diffuse
+/// light and shadows stay the title's. Without the builder: [`on`].
 pub(crate) fn on_for(role: Role) -> bool {
     if on() {
         return true;
