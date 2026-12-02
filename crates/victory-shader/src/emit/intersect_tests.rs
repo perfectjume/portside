@@ -625,6 +625,16 @@ fn the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 }
 
 #[test]
+fn a_node_across_a_page_of_title_memory_matches_the_reference_on_the_card() {
+    // The first 32-bit box node in the last 64 bytes of a 64 KiB page (the
+    // directory's unit): its second half is the next page's, looked up on
+    // its own; every other node's second half is taken from its first's copy.
+    let base = 0x12_3456_FFC0 - u64::from(NODES);
+    let _memory = Memory::at(base);
+    run(true, WHOLE, base + u64::from(NODES), true);
+}
+
+#[test]
 fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     // The title's other way: the structure's address in the descriptor
     // (in 256-byte units, 40 bits), a 32-bit pointer from there. Here with

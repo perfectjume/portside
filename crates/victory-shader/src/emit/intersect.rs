@@ -39,6 +39,14 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Whether the second half of a 128-byte node is looked up in the memory
+/// directory on its own (`VICTORY_BVH_SECOND_LOOK=1`, as before 2 Dec 2026)
+/// rather than taken from the first half's copy when both lie in one page.
+fn second_look() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SECOND_LOOK").is_some_and(|v| v == "1"))
+}
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -46,9 +54,9 @@ enum NodeAt {
     Buffer { handle: V, byte: V },
     /// In title memory: the raw view of the host copy holding the node's
     /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
-    /// the node's address, for the second half of a 128-byte node, and
-    /// whether there is a copy.
-    Memory { handle: V, byte: V, low: V, high: V, mapped: V },
+    /// the node's address, for the second half of a 128-byte node, whether
+    /// there is a copy, and the copy's view slot.
+    Memory { handle: V, byte: V, low: V, high: V, mapped: V, slot: V },
 }
 
 /// The ray operands, as floats.
@@ -164,13 +172,14 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
+                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, guard);
                 NodeAt::Memory {
                     handle,
                     byte,
                     low,
                     high,
                     mapped,
+                    slot,
                 }
             }
         };
@@ -227,7 +236,7 @@ impl<'a> Lower<'a> {
     /// host copy holding the address and the byte in that view
     /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
     /// is left for the host to fetch, for lanes that run).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V) {
+    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V, V) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -244,11 +253,23 @@ impl<'a> Lower<'a> {
             let inside = self.s.m.bin(c, Bin::And, in_low, in_high);
             let outside = self.s.m.i32(0xffff_ff00);
             let at = self.s.m.select(c, inside, at, outside);
-            return (handle, at, inside);
+            return (handle, at, inside, slot);
         }
-        let (handle, byte) = self.memory(low, high, guard, false);
+        let (slot, byte) = self.memory_slot(low, high, guard, false);
         let mapped = self.page_there.expect("memory says");
-        (handle, byte, mapped)
+        let handle = self.memory_handle(slot);
+        (handle, byte, mapped, slot)
+    }
+
+    /// The handle of a node's copy at view slot `slot` ([`Self::bvh_memory`]).
+    fn bvh_handle(&mut self, slot: V) -> V {
+        #[cfg(test)]
+        if TEST_MEMORY.get().is_some() {
+            // The tests' stand-in is a buffer view (`bvh_memory`).
+            let c = self.cur;
+            return self.s.heap_handle(c, slot, false, false, (11, 0));
+        }
+        self.memory_handle(slot)
     }
 
     /// The second 64 bytes of a 128-byte node: in a page, and in a copy, of
@@ -260,17 +281,29 @@ impl<'a> Lower<'a> {
                 let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
                 NodeAt::Buffer { handle, byte }
             }
-            NodeAt::Memory { low, high, .. } => {
-                let (low, high) = self.address_plus(low, high, 64);
-                // Every lane in this block runs the instruction.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
-                NodeAt::Memory {
-                    handle,
-                    byte,
-                    low,
-                    high,
-                    mapped,
+            NodeAt::Memory { low, high, byte, mapped, slot, .. } => {
+                let (low2, high2) = self.address_plus(low, high, 64);
+                if second_look() {
+                    // Every lane in this block runs the instruction.
+                    let (handle, byte, mapped, slot) = self.bvh_memory(low2, high2, None);
+                    return NodeAt::Memory { handle, byte, low: low2, high: high2, mapped, slot };
                 }
+                // A node is 64 bytes on 64: its second half is in the first's
+                // 64 KiB page (the directory's unit), so in the same copy 64
+                // bytes on, unless the first is the page's last 64 bytes. Only
+                // lanes whose node crosses look again: the look is a read the
+                // second half's reads wait for, in every traversal step.
+                let c = self.cur;
+                let (k64k, last, k64) = (self.s.m.i32(0xFFFF), self.s.m.i32(0xFFC0), self.s.m.i32(64));
+                let within = self.s.m.bin(c, Bin::And, low, k64k);
+                let crosses = self.s.m.cmp(c, pred::EQ, within, last);
+                let near = self.s.m.bin(c, Bin::Add, byte, k64);
+                let gate = self.begin_guarded(Some(crosses));
+                let (_, far_byte, far_mapped, far_slot) = self.bvh_memory(low2, high2, None);
+                let merged = self.end_guarded(gate, &[(far_slot, slot), (far_byte, near), (far_mapped, mapped)]);
+                let (slot, byte, mapped) = (merged[0], merged[1], merged[2]);
+                let handle = self.bvh_handle(slot);
+                NodeAt::Memory { handle, byte, low: low2, high: high2, mapped, slot }
             }
         }
     }
