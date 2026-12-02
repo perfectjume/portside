@@ -203,6 +203,10 @@ struct Stats {
     /// view, a structure named in upload memory.
     came: [u64; 4],
     micros: u64,
+    /// Pages given a copy because a store was lost to them, and pages of
+    /// title buffers' copies opened to the builder's stores.
+    store_pages: u64,
+    opened: u64,
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -721,6 +725,41 @@ impl Memory {
         }
         pages.sort_unstable();
         let mut made = 0;
+        // A store the structure builder lost names a page it builds in: given
+        // a copy whatever the limits for reads (a ray in a structure that is
+        // not right reads anywhere; a store does not). Without, the same pages
+        // lost the builder's stores frame after frame once the reads had taken
+        // all 2,048 (2 Dec: 15,391 stores lost in a run, the structures there
+        // stale for good). `VICTORY_STORE_PAGES=0`: as reads.
+        if store_pages() {
+            dropped.sort_unstable();
+            dropped.dedup();
+            for &page in &dropped {
+                if self.copy_of(page).is_none() && self.map(page) {
+                    self.stats.store_pages += 1;
+                    self.bring(page, page + 1);
+                }
+            }
+            // A page of a title buffer's copy is closed to stores by address
+            // (a builder that goes wrong would write over the title's buffers);
+            // one the builder stores in all the same is a structure kept
+            // there (2 Dec: the same 0.7 MB lost 11-13 stores every frame, a
+            // structure rebuilt each frame and never there): opened.
+            closed.sort_unstable();
+            closed.dedup();
+            for &page in &closed {
+                if page < u64::from(MEMORY_PAGES) {
+                    let entry = self.entry(page);
+                    // SAFETY: an entry of the directory, under the mutex.
+                    let raw = unsafe { entry.read_volatile() };
+                    if raw & MEMORY_READ_ONLY != 0 {
+                        // SAFETY: as above.
+                        unsafe { entry.write_volatile(raw & !MEMORY_READ_ONLY) };
+                        self.stats.opened += 1;
+                    }
+                }
+            }
+        }
         for &page in &pages {
             if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
@@ -811,7 +850,7 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}, for lost stores {}, opened to stores {}",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -833,7 +872,9 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.faulted
+            self.faulted,
+            s.store_pages,
+            s.opened
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -888,7 +929,24 @@ pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool
     asked
 }
 
-/// Stores by address that were dropped in a frame (`VICTORY_NOTE_STORES=1`): to
+/// The bytes from an address in a builder dispatch's constants that are
+/// given copies before it runs (`VICTORY_MEMORY_CONST_KB`; 1 byte, its page,
+/// unless set): what the builder stores past them is lost the first time.
+fn const_ahead() -> u64 {
+    static KB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KB.get_or_init(|| {
+        std::env::var("VICTORY_MEMORY_CONST_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(1, |kb| (kb << 10).clamp(1, BUILT))
+    })
+}
+
+/// Whether a page a store was lost to gets a copy beyond the limits for reads
+/// (`VICTORY_STORE_PAGES=0`: no). Needs the stores' notes (`VICTORY_NOTE_STORES`).
+fn store_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STORE_PAGES").is_none_or(|v| v != "0"))
+}
+
+/// Stores by address that were dropped in a frame (`VICTORY_NOTE_STORES`): to
 /// pages without a copy (`dropped`) and to pages closed to stores (`closed`),
 /// one entry per page and place. Said every time for the first 50 frames with
 /// any, then every 100th.
@@ -1014,6 +1072,7 @@ pub(crate) fn ready(
     // memory is refused.
     let held = |m: &Memory| m.pages.len() as u64;
     let before = held(m);
+    let ahead = if builds { const_ahead() } else { 1 };
     for (i, &c) in constants.iter().enumerate() {
         if let Some(&high) = constants.get(i + 1)
             && (1..=0x1F).contains(&high)
@@ -1021,13 +1080,13 @@ pub(crate) fn ready(
         {
             let at = u64::from(c) | u64::from(high) << 32;
             if named(1, at) {
-                m.ready(at, 1);
+                m.ready(at, ahead);
             }
         }
         if builds && (0x0100_0000..0x2000_0000).contains(&c) {
             let at = u64::from(c) << 8;
             if named(1, at) {
-                m.ready(at, 1);
+                m.ready(at, ahead);
             }
         }
     }
