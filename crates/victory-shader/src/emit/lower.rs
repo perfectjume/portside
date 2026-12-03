@@ -169,14 +169,42 @@ pub(super) fn prepare(parts: &Parts) -> Result<Prepared, ShaderError> {
 /// where two host waves of 32 stand for a console wave (they exchange, which
 /// takes all lanes).
 fn counted_in_threads(parts: &Parts) -> bool {
-    let crate::native::StageIo::Cs(cs) = &parts.native.io else {
+    one_dimensional_builder(parts.native) && leaves_at_count(parts.native, parts.p)
+}
+
+/// A program of the structure builder (spilled user data) in one-dimensional thread groups:
+/// one whose dispatches may be counted in threads (`THREAD_DIMENSIONS`).
+fn one_dimensional_builder(native: &NativeProgram) -> bool {
+    let StageIo::Cs(cs) = &native.io else {
         return false;
     };
-    cs.threads[0] > 1
-        && cs.threads[1..] == [1, 1]
-        && crate::spill::is_spilled(parts.native)
-        && (!parts.native.wave64 || host_max_wave() >= 64)
-        && !parts.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+    cs.threads[0] > 1 && cs.threads[1..] == [1, 1] && crate::spill::is_spilled(native)
+}
+
+/// Whether the lanes past a dispatch's count of threads can leave at once ([`lower`]'s
+/// `counted`): not where a console wave is two host waves, which exchange and meet, nor with
+/// group barriers, which wait for every thread.
+fn leaves_at_count(native: &NativeProgram, p: &Program) -> bool {
+    (!native.wave64 || host_max_wave() >= 64)
+        && !p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+}
+
+/// Whether `p` starts with only the lanes of its console wave below a dispatch's count of
+/// threads ([`crate::structure::with_entry_lanes`]; `Lower::entry_exec` works them out): a
+/// builder's program counted in threads whose other lanes cannot leave at once
+/// ([`leaves_at_count`]). Before 3 Dec 2026 they ran with every lane on: the box chunks of
+/// the unpacked structures, whose last wave has a lane or a few, counted 64 lanes
+/// (`s_bcnt1 exec`), and their other lanes wrote nodes from what lay past the chunk (no
+/// unpacked structure's root was right; 97% of them empty or broken).
+/// `VICTORY_ENTRY_LANES=0`: off. Part of the translation: the shader cache keys on it.
+pub(super) fn entry_lanes(native: &NativeProgram, p: &Program) -> bool {
+    entry_lanes_on() && one_dimensional_builder(native) && !leaves_at_count(native, p)
+}
+
+/// [`entry_lanes`]'s switch.
+pub(super) fn entry_lanes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ENTRY_LANES").is_none_or(|v| v != "0"))
 }
 
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
@@ -6116,7 +6144,12 @@ impl<'a> Lower<'a> {
     /// Values of the program's input registers.
     fn inputs(&mut self) -> Result<(), Stop> {
         let io_inputs: HashMap<Value, Input> = self.x.io.inputs.iter().copied().collect();
+        let entry = self.entry_exec();
         for &(reg, v) in &self.x.p.inputs {
+            if let Some(&(_, x)) = entry.iter().find(|e| e.0 == v) {
+                self.vals.insert(v, Val::I32(x));
+                continue;
+            }
             let val = match reg {
                 Reg::S(_) if self.params.contains_key(&v) => continue, // loaded on first use
                 // Most programs only interpolate with them: loaded on first
@@ -6153,6 +6186,78 @@ impl<'a> Lower<'a> {
             self.vals.insert(v, val);
         }
         Ok(())
+    }
+
+    /// The EXEC a console wave starts with where the structurizer took it as a mask it cannot
+    /// see into ([`entry_lanes`]): per dword of it (its input value), the console's: the
+    /// wave's lanes below the dispatch's count of threads (`USER_DISPATCH_THREADS_X`; 0, as
+    /// when the dispatch is not counted in threads: all of them). Empty for other programs.
+    fn entry_exec(&mut self) -> Vec<(Value, V)> {
+        let p = self.x.p;
+        let st = self.x.st;
+        let input = |reg| p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1);
+        let Some(lo) = input(Reg::S(EXEC)) else {
+            return Vec::new();
+        };
+        let opaque = st
+            .masks
+            .get(&lo)
+            .is_some_and(|&m| st.bools.support(m) == [Atom::Opaque(lo)]);
+        let Some([width, ..]) = self.s.threads.filter(|_| opaque) else {
+            return Vec::new();
+        };
+        let e = self.s.entry;
+        let wave: u32 = if self.x.native.wave64 { 64 } else { 32 };
+        let limit = self.host_word(RootType::Other(super::shader::USER_DISPATCH_THREADS_X), 0, width);
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let thread = self.console_thread();
+        let m = &mut self.s.m;
+        let (k_width, k_wave, k_base, k32, k31, one, zero, all) = (
+            m.i32(width),
+            m.i32(wave),
+            m.i32(!(wave - 1)),
+            m.i32(32),
+            m.i32(31),
+            m.i32(1),
+            m.i32(0),
+            m.i32(u32::MAX),
+        );
+        // the first thread of this console wave in the dispatch
+        let base = m.bin(e, Bin::And, thread, k_base);
+        let first = m.bin(e, Bin::Mul, group, k_width);
+        let first = m.bin(e, Bin::Add, first, base);
+        // its lanes below the count
+        let inside = m.cmp(e, pred::IULT, first, limit);
+        let left = m.bin(e, Bin::Sub, limit, first);
+        let short = m.cmp(e, pred::IULT, left, k_wave);
+        let left = m.select(e, short, left, k_wave);
+        let alive = m.select(e, inside, left, zero);
+        let counted = m.cmp(e, pred::NE, limit, zero);
+        let alive = m.select(e, counted, alive, k_wave);
+        // the mask of the first `n` lanes of a dword
+        let mut first_lanes = |n: V| {
+            let whole = m.cmp(e, pred::IUGE, n, k32);
+            let sh = m.bin(e, Bin::And, n, k31);
+            let bits = m.bin(e, Bin::Shl, one, sh);
+            let bits = m.bin(e, Bin::Sub, bits, one);
+            m.select(e, whole, all, bits)
+        };
+        let low = first_lanes(alive);
+        let mut out = vec![(lo, low)];
+        if let Some(hi) = self.pair_high(lo) {
+            let m = &mut self.s.m;
+            let above = m.cmp(e, pred::IUGE, alive, k32);
+            let rest = m.bin(e, Bin::Sub, alive, k32);
+            let rest = m.select(e, above, rest, zero);
+            let whole = m.cmp(e, pred::IUGE, rest, k32);
+            let sh = m.bin(e, Bin::And, rest, k31);
+            let bits = m.bin(e, Bin::Shl, one, sh);
+            let bits = m.bin(e, Bin::Sub, bits, one);
+            out.push((hi, m.select(e, whole, all, bits)));
+        }
+        out
     }
 
     /// Whether the input SGPR `v` is the POPS collision wave id: a program

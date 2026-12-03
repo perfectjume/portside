@@ -572,6 +572,8 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
         t.programs += 1;
         match victory_shader::spill::build(&p) {
             Ok(program) => {
+                // (as the game's translation does: see `emit::entry_lanes`)
+                let _entry = structure::EntryLanes::set(emit::entry_lanes(&p, &program));
                 t.translated += 1;
                 t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
                 // Per-lane descriptors are traced on the per-lane form; its

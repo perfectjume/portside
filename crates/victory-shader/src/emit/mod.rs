@@ -628,6 +628,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(u8::from(warp_atomics()));
     out.push(float_fast() as u8);
     out.push(nan_scrub());
+    out.push(u8::from(lower::entry_lanes_on()));
     // Wave 9 cache salt (disjoint-half WAW LDS barrier elision, static ping-pong
     // exchange phase outside loops, multi-word v_readlane_b32 batching, entry-block
     // attributeAtVertex de-pinning, guard-aware LDS bounds proofs, native UBfe/IBfe,
@@ -757,13 +758,22 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
     let p = crate::spill::build(&native)?;
-    // Structurisation first: tracing per-lane descriptors needs it (its
-    // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
-    let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    structure::with_entry_lanes(lower::entry_lanes(&native, &p), || {
+        // Structurisation first: tracing per-lane descriptors needs it (its
+        // failure is reported after the earlier stages').
+        let st = structure::structure(&p);
+        let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+        let io = io::raise(&p, &native)?;
+        let st = st?;
+        emit(&c, &native, &p, &st, &io, &res)
+    })
+}
+
+/// Whether `p` (of `native`) starts with only the lanes of its console wave below a dispatch's
+/// count of threads: structure it within [`structure::with_entry_lanes`] of this, as
+/// [`translate`] does.
+pub fn entry_lanes(native: &NativeProgram, p: &ir::Program) -> bool {
+    lower::entry_lanes(native, p)
 }
 
 /// Emits a program whose earlier stages already ran ([`emit_once`]). A wave64 compute program

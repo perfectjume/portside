@@ -52,6 +52,36 @@ pub enum Atom {
     Constant(u64),
 }
 
+thread_local! {
+    /// See [`with_entry_lanes`].
+    static ENTRY_LANES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the EXEC a program starts with taken as a mask the pass cannot see into
+/// ([`Atom::Opaque`] of its low dword), not as every lane, when `on`: a console wave of a
+/// dispatch counted in threads starts with only the lanes below the count, which the lowering
+/// works out from the count ([`crate::emit`]'s `entry_lanes`). Lanes still all reach the code:
+/// `s_or_saveexec_b64 -1` turns the others on, as on the console.
+pub fn with_entry_lanes<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let _entry = EntryLanes::set(on);
+    f()
+}
+
+/// [`with_entry_lanes`] until dropped.
+pub struct EntryLanes(bool);
+
+impl EntryLanes {
+    pub fn set(on: bool) -> Self {
+        Self(ENTRY_LANES.with(|e| e.replace(on)))
+    }
+}
+
+impl Drop for EntryLanes {
+    fn drop(&mut self) {
+        ENTRY_LANES.with(|e| e.set(self.0));
+    }
+}
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
@@ -672,7 +702,13 @@ impl<'a> Lanes<'a> {
             } else {
                 lo
             };
-            self.masks.insert((lo, hi), Bool::TRUE);
+            let m = if ENTRY_LANES.with(std::cell::Cell::get) {
+                let born = self.born(lo);
+                self.b.atom(Atom::Opaque(lo), born)
+            } else {
+                Bool::TRUE
+            };
+            self.masks.insert((lo, hi), m);
             self.active.insert(lo);
         }
         let mut execs: Vec<Vec<Option<Bool>>> =

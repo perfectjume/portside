@@ -2053,3 +2053,252 @@ fn a_kept_skip_is_never_taken_wave_wide() {
         kept.map(|e| e.wave())
     );
 }
+
+/// The wave scan of the ray-tracing structure builder's `Box16Rehydration`
+/// (`XboxBvhBuilder`, caa78b8ca62bc3d6, its bytes 0x7c-0x15c; its load of v12 left out):
+/// over the lanes that run (t < s0), the total of the counts in v12's top byte (s41), the
+/// lanes that run (s40) and each lane's exclusive prefix of the counts (v2), through
+/// `dpp8`, `row_mirror`, `row_shr`, `v_permlanex16_b32` and `v_readlane_b32` across the two
+/// host waves, translated as the title's programs are ([`super::emit`]). On the card most
+/// structures the builder unpacked came out empty or broken (3 Dec 2026); this is where its
+/// node offsets come from.
+#[test]
+fn the_structure_builders_wave_scan_is_the_consoles() {
+    let mut words = vec![
+        0x161A_0087, // v_mul_u32_u24 v13, 7, v0
+        0x4A1A_1A83, // v_add_nc_u32 v13, 3, v13
+        0x361A_1A8F, // v_and_b32 v13, 15, v13: count (7t + 3) & 15
+        0x3418_1A98, // v_lshlrev_b32 v12, 24, v13
+        0x3818_1900, // v_or_b32 v12, v0, v12: a mask below it
+        0x341C_0082, // v_lshlrev_b32 v14, 2, v0
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+    ];
+    words.extend_from_slice(&[
+        0xBEA8_107E, // s_bcnt1_i32_b64 s40, exec
+        0x3610_18FF, 0x00FF_FFFF, // v_and_b32 v8, lit(0x00ffffff), v12
+        0x2C14_1898, // v_lshrrev_b32 v10, 24, v12
+        0xBE80_25C1, // s_or_saveexec_b64 s[0:1], -1
+        0xD501_0001, 0x0002_1480, // v_cndmask_b32 v1, 0, v10, s[0:1]
+        0x4A02_02E9, 0xDE54_C101, // v_add_nc_u32 v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+        0x4A02_02E9, 0x9360_1201, // v_add_nc_u32 v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+        0x4A02_02E9, 0x0009_2401, // v_add_nc_u32 v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+        0x4A02_02FA, 0xFF09_4001, // v_add_nc_u32 v1, v1, v1 row_mirror bound_ctrl:1
+        0xD778_0002, 0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+        0x4A02_0302, // v_add_nc_u32 v1, v2, v1
+        0xD760_0002, 0x0001_4101, // v_readlane_b32 s2, v1, 32
+        0x4A02_0202, // v_add_nc_u32 v1, s2, v1
+        0xD760_0029, 0x0001_0101, // v_readlane_b32 s41, v1, 0
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        0xD764_0009, 0x0001_0108, // v_bcnt_u32_b32 v9, v8, 0
+        0xBE80_25C1, // s_or_saveexec_b64 s[0:1], -1
+        0xD501_0001, 0x0002_1480, // v_cndmask_b32 v1, 0, v10, s[0:1]
+        0x7E04_0301, // v_mov_b32 v2, v1
+        0x4A04_04FA, 0xFF09_1102, // v_add_nc_u32 v2, v2, v2 row_shr:1 bound_ctrl:1
+        0x4A04_04FA, 0xFF01_1202, // v_add_nc_u32 v2, v2, v2 row_shr:2
+        0x4A04_04FA, 0xFF01_1402, // v_add_nc_u32 v2, v2, v2 row_shr:4
+        0x4A04_04FA, 0xFF01_1802, // v_add_nc_u32 v2, v2, v2 row_shr:8
+        0xBEFE_03FF, 0xFFFF_0000, // s_mov_b32 exec_lo, lit(0xffff0000)
+        0xBEFF_03FF, 0xFFFF_0000, // s_mov_b32 exec_hi, lit(0xffff0000)
+        0xD778_4803, 0x0305_8302, // v_permlanex16_b32 v3, v2, -1, -1 fi:1
+        0x4A04_0503, // v_add_nc_u32 v2, v3, v2
+        0xD760_0002, 0x0001_3F02, // v_readlane_b32 s2, v2, 31
+        0xBEFE_0380, // s_mov_b32 exec_lo, 0
+        0xBEFF_03C1, // s_mov_b32 exec_hi, -1
+        0x4A04_0402, // v_add_nc_u32 v2, s2, v2
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0xBEFF_03C1, // s_mov_b32 exec_hi, -1
+        0x4C04_0302, // v_sub_nc_u32 v2, v2, v1
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+    ]);
+    words.extend_from_slice(&[
+        0xE070_1000, 0x8002_020E, // buffer_store_dword v2, v14, s[8:11], 0 offen
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x7E06_0229, // v_mov_b32 v3, s41
+        0x7E1E_02FF, 0x0000_0100, // v_mov_b32 v15, 256
+        0xE070_1000, 0x8002_030F, // buffer_store_dword v3, v15, s[8:11], 0 offen
+        0x7E06_0228, // v_mov_b32 v3, s40
+        0x7E1E_02FF, 0x0000_0104, // v_mov_b32 v15, 260
+        0xE070_1000, 0x8002_030F, // buffer_store_dword v3, v15, s[8:11], 0 offen
+    ]);
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&bytes).unwrap();
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let shader = super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+    lower::TEST_HOST_WAVE.set(was);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    let count = |t: u32| (7 * t + 3) & 15;
+    for n in [64u32, 1, 5, 31, 32, 33, 47, 63, 0] {
+        let Some(out) = dispatched_words(&shader, &[n, 0, 0, 0], 66) else {
+            return;
+        };
+        let mut prefix = 0;
+        let mut wrong = Vec::new();
+        for t in 0..n {
+            if out[t as usize] != prefix {
+                wrong.push((t, out[t as usize], prefix));
+            }
+            prefix += count(t);
+        }
+        assert!(wrong.is_empty(), "{n} lanes: prefixes (lane, got, want) {wrong:?}");
+        assert_eq!(out[64], prefix, "{n} lanes: total");
+        assert_eq!(out[65], n, "{n} lanes: lanes counted");
+    }
+}
+
+/// The structure builder's box chunks dispatched counted in threads: a console wave starts
+/// with only its lanes below the count ([`structure::with_entry_lanes`]), which `s_bcnt1 exec`
+/// counts and `s_or_saveexec_b64 -1` turns the others on beside (the wave scan of
+/// [`the_structure_builders_wave_scan_is_the_consoles`]). Two thread groups, each storing its
+/// prefixes, total and count at 66 dwords of its own. Before 3 Dec 2026 every lane ran: the
+/// last chunk, of one lane, counted 64.
+#[test]
+fn a_console_wave_counted_in_threads_starts_with_its_lanes_below_the_count() {
+    let mut words = vec![
+        0x161A_0087, // v_mul_u32_u24 v13, 7, v0
+        0x4A1A_1A83, // v_add_nc_u32 v13, 3, v13
+        0x361A_1A8F, // v_and_b32 v13, 15, v13: count (7t + 3) & 15
+        0x3418_1A98, // v_lshlrev_b32 v12, 24, v13
+        0x3818_1900, // v_or_b32 v12, v0, v12: a mask below it
+        0x341C_0082, // v_lshlrev_b32 v14, 2, v0
+        0x7E20_0206, // v_mov_b32 v16, s6: the thread group
+        0x1620_20FF, 0x0000_0108, // v_mul_u32_u24 v16, 264, v16
+        0x4A1C_210E, // v_add_nc_u32 v14, v14, v16
+        0xBEA8_107E, // s_bcnt1_i32_b64 s40, exec
+        0x3610_18FF, 0x00FF_FFFF, // v_and_b32 v8, lit(0x00ffffff), v12
+        0x2C14_1898, // v_lshrrev_b32 v10, 24, v12
+        0xBE80_25C1, // s_or_saveexec_b64 s[0:1], -1
+        0xD501_0001, 0x0002_1480, // v_cndmask_b32 v1, 0, v10, s[0:1]
+        0x4A02_02E9, 0xDE54_C101, // v_add_nc_u32 v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+        0x4A02_02E9, 0x9360_1201, // v_add_nc_u32 v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+        0x4A02_02E9, 0x0009_2401, // v_add_nc_u32 v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+        0x4A02_02FA, 0xFF09_4001, // v_add_nc_u32 v1, v1, v1 row_mirror bound_ctrl:1
+        0xD778_0002, 0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+        0x4A02_0302, // v_add_nc_u32 v1, v2, v1
+        0xD760_0002, 0x0001_4101, // v_readlane_b32 s2, v1, 32
+        0x4A02_0202, // v_add_nc_u32 v1, s2, v1
+        0xD760_0029, 0x0001_0101, // v_readlane_b32 s41, v1, 0
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        0xD764_0009, 0x0001_0108, // v_bcnt_u32_b32 v9, v8, 0
+        0xBE80_25C1, // s_or_saveexec_b64 s[0:1], -1
+        0xD501_0001, 0x0002_1480, // v_cndmask_b32 v1, 0, v10, s[0:1]
+        0x7E04_0301, // v_mov_b32 v2, v1
+        0x4A04_04FA, 0xFF09_1102, // v_add_nc_u32 v2, v2, v2 row_shr:1 bound_ctrl:1
+        0x4A04_04FA, 0xFF01_1202, // v_add_nc_u32 v2, v2, v2 row_shr:2
+        0x4A04_04FA, 0xFF01_1402, // v_add_nc_u32 v2, v2, v2 row_shr:4
+        0x4A04_04FA, 0xFF01_1802, // v_add_nc_u32 v2, v2, v2 row_shr:8
+        0xBEFE_03FF, 0xFFFF_0000, // s_mov_b32 exec_lo, lit(0xffff0000)
+        0xBEFF_03FF, 0xFFFF_0000, // s_mov_b32 exec_hi, lit(0xffff0000)
+        0xD778_4803, 0x0305_8302, // v_permlanex16_b32 v3, v2, -1, -1 fi:1
+        0x4A04_0503, // v_add_nc_u32 v2, v3, v2
+        0xD760_0002, 0x0001_3F02, // v_readlane_b32 s2, v2, 31
+        0xBEFE_0380, // s_mov_b32 exec_lo, 0
+        0xBEFF_03C1, // s_mov_b32 exec_hi, -1
+        0x4A04_0402, // v_add_nc_u32 v2, s2, v2
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0xBEFF_03C1, // s_mov_b32 exec_hi, -1
+        0x4C04_0302, // v_sub_nc_u32 v2, v2, v1
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+    ];
+    words.extend_from_slice(&[
+        0xE070_1000, 0x8002_020E, // buffer_store_dword v2, v14, s[8:11], 0 offen
+        0x7E06_0229, // v_mov_b32 v3, s41
+        0x7E1E_02FF, 0x0000_0100, // v_mov_b32 v15, 256
+        0x4A1E_210F, // v_add_nc_u32 v15, v15, v16
+        0xE070_1000, 0x8002_030F, // buffer_store_dword v3, v15, s[8:11], 0 offen
+        0x7E06_0228, // v_mov_b32 v3, s40
+        0x7E1E_02FF, 0x0000_0104, // v_mov_b32 v15, 260
+        0x4A1E_210F, // v_add_nc_u32 v15, v15, v16
+        0xE070_1000, 0x8002_030F, // buffer_store_dword v3, v15, s[8:11], 0 offen
+    ]);
+    let mut native = native(&words);
+    // s0..s5 (s5 set in the prologue), the thread group's x in s6
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: 6 << 1 | 1 << 7,
+        threads: [64, 1, 1],
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::with_entry_lanes(true, || structure::structure(&p)).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&bytes).unwrap();
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let shader = super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+    lower::TEST_HOST_WAVE.set(was);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    let limit = shader
+        .user_data
+        .iter()
+        .find(|u| u.root == RootType::Other(super::USER_DISPATCH_THREADS_X))
+        .expect("the count of threads asked for");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let (root, pso) = match host.compute_pipeline(&shader) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("the hardware device does not take this program: {e}; not run");
+            return;
+        }
+    };
+    let count = |t: u32| (7 * t + 3) & 15;
+    for n in [65u32, 66, 70, 95, 96, 97, 127, 128, 0] {
+        let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+        constants[limit.index as usize] = n;
+        let out = host
+            .dispatch(&root, &pso, &Dispatch {
+                roots: vec![(0, Root::Constants(constants))],
+                views: &[View::RawUav(132)],
+                samplers: &[],
+                groups: [2, 1, 1],
+            })
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        let out = &out[0];
+        for g in 0..2u32 {
+            let alive = if n == 0 { 64 } else { n.saturating_sub(64 * g).min(64) };
+            let at = (66 * g) as usize;
+            let mut prefix = 0;
+            let mut wrong = Vec::new();
+            for t in 0..64 {
+                let want = if t < alive { prefix } else { 0 };
+                if out[at + t as usize] != want {
+                    wrong.push((t, out[at + t as usize], want));
+                }
+                if t < alive {
+                    prefix += count(t);
+                }
+            }
+            assert!(wrong.is_empty(), "count {n}, group {g}: (lane, got, want) {wrong:?}");
+            assert_eq!(out[at + 64], prefix, "count {n}, group {g}: total");
+            assert_eq!(out[at + 65], alive, "count {n}, group {g}: lanes counted");
+        }
+    }
+}
+
+/// (By hand: `VICTORY_DXIL_OF=<container file>` translates it, the DXIL written beside it as
+/// `<file>.dxil`.)
+#[test]
+#[ignore]
+fn dxil_of_a_container() {
+    let Some(path) = std::env::var_os("VICTORY_DXIL_OF") else { return };
+    let bytes = std::fs::read(&path).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let shader = super::translate(&bytes).expect("translate");
+    lower::TEST_HOST_WAVE.set(was);
+    let mut out = std::path::PathBuf::from(&path).into_os_string();
+    out.push(".dxil");
+    std::fs::write(&out, &shader.dxil).expect("write");
+    eprintln!("{} bytes of DXIL", shader.dxil.len());
+}
