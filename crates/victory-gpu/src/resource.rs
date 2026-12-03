@@ -2638,21 +2638,25 @@ fn framegen_settled() -> bool {
         && crate::streamline::framegen_presents() >= 60
 }
 
-/// The line once frame generation's memory is in use: the budget less a
-/// GiB or a twelfth of it, whichever is more (13.3 GB of 14.6), or less
-/// `VICTORY_TEXTURE_ROOM_FG_FREE_MB` (256 to 4,096) if that is set.
+/// The line once frame generation's memory is in use: the layer's own line
+/// ([`line_for`]: the budget less 768 MiB or a twentieth of it, never
+/// under 90 %), or the budget less `VICTORY_TEXTURE_ROOM_FG_FREE_MB` (256 to
+/// 4,096) if that is set. Until 4 Dec: less a GiB or a twelfth (13,748 MB
+/// of 14,998, where this is 14,230).
 ///
 /// 3 Dec night, steered walk steer-5 (the user's settings, FG 2x): on the
 /// front porch in full sun Jason's arms were black for ~10 s while 1.9 to
 /// 2.3 k texture takings a second were held back with the card at 13,716
 /// MB of this line's 13,748 (budget 14,998) and no reserve kept: the card
 /// was really at the line. The layer's own line ([`line_for`]) keeps 768
-/// MiB free, not 1,250.
+/// MiB free, not 1,250. steer-6 (that line, the same walk and on to the
+/// street): no texture held back after the loading screen, arms and face
+/// drawn on both porches.
 #[cfg(any(windows, test))]
 fn settled_line(budget: u64) -> u64 {
     match settled_free() {
         Some(free) => budget.saturating_sub(free),
-        None => budget.saturating_sub((1u64 << 30).max(budget / 12)),
+        None => line_for(budget),
     }
 }
 
@@ -6057,15 +6061,17 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(line_for(0), 0);
     }
 
-    /// With frame generation's memory in use, the line leaves a GiB or a
-    /// twelfth of the budget free.
+    /// With frame generation's memory in use, the line is the layer's own:
+    /// 768 MiB or a twentieth of the budget free, never under 90 %.
     #[test]
-    fn settled_line_leaves_a_twelfth_or_a_gib() {
+    fn settled_line_is_the_layers_own_line() {
         const MIB: u64 = 1 << 20;
-        // 14,646 MB: a twelfth (1,220 MB) is more than a GiB.
-        assert_eq!(settled_line(14_646 * MIB), 14_646 * MIB - 14_646 * MIB / 12);
-        // 8 GB: a GiB.
-        assert_eq!(settled_line(8_000 * MIB), 8_000 * MIB - 1024 * MIB);
+        // The user's 4080 (budget 14,998 MB): 768 MiB free, 14,230 MB.
+        assert_eq!(settled_line(14_998 * MIB), 14_230 * MIB);
+        // 24 GB: a twentieth.
+        assert_eq!(settled_line(24_000 * MIB), 22_800 * MIB);
+        // 6 GB: 90 %.
+        assert_eq!(settled_line(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(settled_line(0), 0);
     }
 
