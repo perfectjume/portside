@@ -17069,6 +17069,14 @@ impl Meter {
                                         / crate::resource::SWEPT_US[0].load(Ordering::Relaxed).max(1) as f64,
                                     crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
                                 );
+                                if crate::resource::held_blur() {
+                                    let [tails, tail_bytes, kept] = [0, 1, 2].map(|i| crate::resource::TAILS[i].load(Ordering::Relaxed));
+                                    tracing::info!(
+                                        "slots held back for room shown blurred (VICTORY_HELD_BLUR=0: shown nothing), since the start: {} slot                                          takings; {tails} host copies of textures' smallest levels made for them ({} MB on the card); {kept}                                          askings for more levels of those turned down while the card had no room",
+                                        crate::draw::HEAP_TEXTURES_BLURRED.load(Ordering::Relaxed),
+                                        tail_bytes >> 20
+                                    );
+                                }
                             }
                             {
                                 let mode = crate::watch::page_writes();

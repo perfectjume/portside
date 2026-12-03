@@ -1724,6 +1724,10 @@ pub(crate) struct HostTexture {
     /// Made in place of one with fewer levels: the slots that show that one
     /// are made again once this one was filled whole.
     pub(crate) grown: std::sync::atomic::AtomicBool,
+    /// Its smallest levels alone, made for slots held back for room
+    /// ([`tail_base`]): not replaced by one with more levels while the card
+    /// has none.
+    pub(crate) tail: bool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
@@ -1924,6 +1928,13 @@ pub(crate) fn want_level(this: This, first: u32) {
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
+    // While a slot held back for room is made blurred, no copy of its
+    // texture grows; a copy of its smallest levels made for such slots
+    // stays until the card has room again ([`tail_base`]).
+    if tail_for(this).is_some() || (host.tail && NO_ROOM.load(Relaxed)) {
+        TAILS[2].fetch_add(1, Relaxed);
+        return;
+    }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
@@ -1932,6 +1943,116 @@ pub(crate) fn want_level(this: This, first: u32) {
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
+}
+
+/// Whether a slot held back for room shows its texture blurred instead of
+/// not at all (`VICTORY_HELD_BLUR=0`: not at all, as before): a host copy
+/// the texture has already is shown if it holds the levels the slot views,
+/// or fewer; one with none is given a copy of its smallest levels
+/// ([`tail_base`]), replaced by one with the levels viewed once the card has
+/// room. A slot shown nothing reads zeros: black in sun where the colour
+/// was held back (3 Dec, the user's black house and fire hydrant; Jason's
+/// arms on the front porch in steer-5).
+#[cfg(windows)]
+pub(crate) fn held_blur() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELD_BLUR").is_none_or(|v| v != "0") && held_only())
+}
+
+/// The longest side of the level a copy for a held slot starts at, in
+/// texels, and the most bytes of title memory its levels take.
+#[cfg(windows)]
+const TAIL_SIDE: u64 = 128;
+#[cfg(windows)]
+const TAIL_BYTES: u64 = 128 << 10;
+
+#[cfg(windows)]
+thread_local! {
+    /// While a slot held back for room is made: its texture, and the first
+    /// level a host copy of it made now starts at, at least ([`set_tail`]).
+    static TAIL: std::cell::Cell<Option<(usize, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// A host copy of title texture `this` made now on this thread starts at
+/// level `base` at least (`None`: as its views say): for a slot held back
+/// for room, until the next slot.
+#[cfg(windows)]
+pub(crate) fn set_tail(tail: Option<(This, u32)>) {
+    TAIL.with(|t| t.set(tail.map(|(this, base)| (this as usize, base))));
+}
+
+/// [`set_tail`]'s level for `this`, if it was set for it.
+#[cfg(windows)]
+fn tail_for(this: This) -> Option<u32> {
+    TAIL.with(std::cell::Cell::get).filter(|&(t, _)| t == this as usize).map(|(_, base)| base)
+}
+
+/// Since the start: copies of textures' smallest levels made for slots held
+/// back for room, their bytes on the card, and askings for more levels of
+/// one turned down while the card had no room.
+#[cfg(windows)]
+pub(crate) static TAILS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// For a slot held back for room that views placed texture `this` from
+/// level `first`: the level a host copy of its smallest levels starts at
+/// (the first with no side over [`TAIL_SIDE`], or the one its layout lets
+/// a copy start at below that), if the texture has no host copy, can have
+/// one that starts at a level of its own ([`base_level`]), and those levels
+/// take at most [`TAIL_BYTES`] of title memory; else `None` (the slot waits
+/// for room, shown nothing).
+#[cfg(windows)]
+pub(crate) fn tail_base(this: This, first: u32) -> Option<u32> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const TEXTURE_2D: u32 = 3;
+    if this.is_null() || !held_blur() || is_aliased(this) {
+        return None;
+    }
+    let r = resource(this);
+    let d = &r.desc;
+    if !fills(d)
+        || d.dimension != TEXTURE_2D
+        || d.depth_or_array_size != 1
+        || d.mip_levels <= 1
+        || d.sample_count > 1
+        || !r.host.placed.load(Relaxed)
+        || r.host.refused.load(Relaxed)
+        || r.host.permanent_copy.get().is_some()
+        || r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    {
+        return None;
+    }
+    let mut want = 0;
+    while want + 1 < u32::from(d.mip_levels) && ((d.width >> want) > TAIL_SIDE || (u64::from(d.height) >> want) > TAIL_SIDE) {
+        want += 1;
+    }
+    let base = base_level(d, want);
+    if base == 0 || base <= base_level(d, first) {
+        return None;
+    }
+    let t = texture_layout(d).filter(|t| t.planes.len() == 1)?;
+    let layout = &t.planes[0].layout;
+    (layout.bytes_from(read_from(layout, base)) <= TAIL_BYTES).then_some(base)
+}
+
+/// Whether title texture `this`'s host copy lacks levels a view of it from
+/// `first` shows (`Some(true)`: it would be replaced by one with them,
+/// [`want_level`]) or holds them (`Some(false)`); `None` if it has none now.
+/// Nothing is made, and it is no use of the texture.
+#[cfg(windows)]
+pub(crate) fn copy_short(this: This, first: u32) -> Option<bool> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    if r.host.permanent_copy.get().is_some() {
+        return Some(false);
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let (host, _) = made.as_ref()?;
+    Some(host.base > 0 && host.base > base_level(&r.desc, first))
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -2277,12 +2398,19 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
+        let mut tail_made = false;
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
+            }
+            if let Some(tail) = tail_for(this)
+                && tail > base
+            {
+                base = tail;
+                tail_made = true;
             }
         }
         let (texture, castable_r9g9b9e5) = match texture {
@@ -2321,6 +2449,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         host.castable_r9g9b9e5 = castable_r9g9b9e5;
         host.base = base;
+        host.tail = tail_made;
+        if tail_made {
+            TAILS[0].fetch_add(1, Relaxed);
+            TAILS[1].fetch_add(host.bytes, Relaxed);
+        }
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -2399,6 +2532,17 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+    let room = room_now(memory);
+    NO_ROOM.store(!room, std::sync::atomic::Ordering::Relaxed);
+    room
+}
+
+/// Whether the texture pass last found the card without room ([`room`]).
+#[cfg(windows)]
+static NO_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn room_now(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -3543,6 +3687,7 @@ impl HostTexture {
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
+            tail: false,
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             write_gen: std::sync::atomic::AtomicU64::new(1),
@@ -3570,6 +3715,7 @@ impl HostTexture {
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
+            tail: false,
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             write_gen: std::sync::atomic::AtomicU64::new(1),

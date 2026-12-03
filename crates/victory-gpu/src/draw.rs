@@ -1771,6 +1771,27 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// Slots held back for room shown blurred instead (a host copy with fewer
+/// levels, or one of the texture's smallest levels made for them:
+/// `crate::resource::held_blur`), since the start.
+pub(crate) static HEAP_TEXTURES_BLURRED: AtomicU64 = AtomicU64::new(0);
+
+/// For a slot held back for room (`crate::resource::held_blur`): the title
+/// texture its view shows (made for a placed one, as the slot's making
+/// would), and the first level the view shows.
+#[cfg(windows)]
+fn blur_texture(view: Option<&View>) -> Option<(This, u32)> {
+    const BUFFER: u32 = 1;
+    match view? {
+        View::Placed(false, resource, desc) if resource[0] != BUFFER => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            Some((crate::resource::texture_at(address, resource)?, crate::resource::first_mip(desc)))
+        }
+        &View::Shader(object, _) => Some((object as This, 0)),
+        _ => None,
+    }
+}
+
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`VICTORY_FULL_CARD_PASS=0`:
 /// no, as before: they stay due, each pass looks at the same ones again
@@ -1912,6 +1933,10 @@ fn queue_batch() -> bool {
 struct Tells<'a> {
     host: &'a crate::descriptor::host::HostHeap,
     told: Vec<(u32, u64, u64, crate::descriptor::host::Told)>,
+    /// For the slot in hand, shown blurred while held back for room
+    /// (`crate::resource::held_blur`): whatever came of it, it is due again
+    /// from this frame, or once the card has room.
+    hold: Option<u64>,
 }
 
 impl Tells<'_> {
@@ -1921,6 +1946,10 @@ impl Tells<'_> {
 
     fn tell(&mut self, index: u32, write: u64, what: crate::descriptor::host::Told) {
         use crate::descriptor::host::Told;
+        let what = match (self.hold, what) {
+            (Some(due), Told::Done(_) | Told::Recheck(..) | Told::Later(..)) => Told::Held(due),
+            (_, what) => what,
+        };
         let host = self.host;
         if !queue_batch() {
             rest(0, || match what {
@@ -5316,9 +5345,13 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
-        let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
+        let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH), hold: None };
         use crate::descriptor::host::Told;
         for ((index, write), knew) in due.into_iter().zip(known) {
+            // (The last slot's blurred making ends here.)
+            if tells.hold.take().is_some() {
+                crate::resource::set_tail(None);
+            }
             let at_time = began.elapsed() > span;
             if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
@@ -5497,24 +5530,49 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             if !room {
-                let has_its_texture = reupload_when_full()
-                    && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+                let made_from =
+                    rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+                // `VICTORY_HELD_BLUR` (`crate::resource::held_blur`): what of
+                // the texture is on the card already. A host copy with the
+                // levels this view shows takes no more room to show; one
+                // with fewer is shown blurred (a slot made from it goes on
+                // showing it); a texture with none is given a copy of its
+                // smallest levels. Until the card has room again.
+                let texture = if crate::resource::held_blur() { rest(1, || blur_texture(held.as_ref())) } else { None };
+                let short = texture.and_then(|(texture, first)| crate::resource::copy_short(texture, first));
+                let has_its_texture = (reupload_when_full() && made_from && short != Some(true)) || short == Some(false);
                 if !has_its_texture {
-                    refused += 1;
-                    outcome(slot_outcome::HELD);
-                    if full_card_pass() {
-                        // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
-                        // goes on, within a count that bounds one pass.
-                        tells.tell(index, write, Told::Held(frame + most));
-                        if refused > 1024 {
+                    let tail = match (texture, short) {
+                        (Some(_), Some(true)) if made_from => None,
+                        (Some((texture, _)), Some(true)) => Some((texture, 0)),
+                        (Some((texture, first)), None) => {
+                            rest(1, || crate::resource::tail_base(texture, first)).map(|base| (texture, base))
+                        }
+                        _ => None,
+                    };
+                    if let Some(tail) = tail {
+                        HEAP_TEXTURES_BLURRED.fetch_add(1, Ordering::Relaxed);
+                        crate::resource::set_tail(Some(tail));
+                        tells.hold = Some(frame + most);
+                    } else {
+                        refused += 1;
+                        outcome(slot_outcome::HELD);
+                        if full_card_pass() {
+                            // Held back for the frames of about four seconds
+                            // (`most`), or until the card has room; the pass
+                            // goes on, within a count that bounds one pass.
+                            tells.tell(index, write, Told::Held(frame + most));
+                            if refused > 1024 {
+                                break;
+                            }
+                        } else if refused > 256 {
                             break;
                         }
-                    } else if refused > 256 {
-                        break;
+                        continue;
                     }
-                    continue;
                 }
+            }
+            if !room && tells.hold.is_none() {
                 let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || n.is_multiple_of(500) {
                     tracing::info!(
@@ -5787,6 +5845,9 @@ impl State {
                 Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
                 None => Told::Done(again),
             });
+        }
+        if tells.hold.take().is_some() {
+            crate::resource::set_tail(None);
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
