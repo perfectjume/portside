@@ -598,7 +598,7 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
         lines.push(if no_dlss_fg {
             "USING AMD FSR 3 FRAME GEN INSTEAD: 2X AT MOST".into()
         } else {
-            "FRAME GEN: AMD FSR 3 (CHOSEN IN THE LAUNCHER), 2X AT MOST".into()
+            "FRAME GEN: AMD FSR 3 (LAUNCHER CHOICE), 2X AT MOST".into()
         });
         lines.push("FSR 3 FRAME GEN NEEDS DLSS UPSCALING (ON)".into());
     } else if f.fsr_needs_dlss {
@@ -606,13 +606,13 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
         lines.push(match f.no_dlss {
             Some(NoDlss::FilesMissing) => "NVIDIA DLSS FILES NOT FOUND (VICTORY_STREAMLINE_DIR)",
             Some(NoDlss::Card) => "THIS CARD HAS NO DLSS UPSCALING",
-            _ => "DLSS UPSCALING IS OFF: TURN IT ON IN THE LAUNCHER > DLSS",
+            _ => "DLSS UPSCALING IS OFF: LAUNCHER > DLSS TURNS IT ON",
         }.into());
     } else if f.fsr_asked && !f.fsr_loaded {
         lines.push("FRAME GEN OFF: AMD FSR 3 FILES NOT FOUND".into());
         lines.push("(AMD FIDELITYFX DLLS, VICTORY_FIDELITYFX_DIR)".into());
     } else if no_dlss_fg {
-        lines.push("LAUNCHER > FRAME GEN TYPE > FSR 3 GIVES 2X ON THIS CARD".into());
+        lines.push("LAUNCHER > FRAME GEN TYPE > FSR 3: 2X ON THIS CARD".into());
     } else if f.dlss_fg_supported {
         lines.push("FRAME GEN: DLSS DID NOT START (SEE THE LOG)".into());
     } else {
