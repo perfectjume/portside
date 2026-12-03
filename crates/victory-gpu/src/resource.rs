@@ -2639,10 +2639,31 @@ fn framegen_settled() -> bool {
 }
 
 /// The line once frame generation's memory is in use: the budget less a
-/// GiB or a twelfth of it, whichever is more (13.3 GB of 14.6).
+/// GiB or a twelfth of it, whichever is more (13.3 GB of 14.6), or less
+/// `VICTORY_TEXTURE_ROOM_FG_FREE_MB` (256 to 4,096) if that is set.
+///
+/// 3 Dec night, steered walk steer-5 (the user's settings, FG 2x): on the
+/// front porch in full sun Jason's arms were black for ~10 s while 1.9 to
+/// 2.3 k texture takings a second were held back with the card at 13,716
+/// MB of this line's 13,748 (budget 14,998) and no reserve kept: the card
+/// was really at the line. The layer's own line ([`line_for`]) keeps 768
+/// MiB free, not 1,250.
 #[cfg(any(windows, test))]
 fn settled_line(budget: u64) -> u64 {
-    budget.saturating_sub((1u64 << 30).max(budget / 12))
+    match settled_free() {
+        Some(free) => budget.saturating_sub(free),
+        None => budget.saturating_sub((1u64 << 30).max(budget / 12)),
+    }
+}
+
+/// `VICTORY_TEXTURE_ROOM_FG_FREE_MB` in bytes, if set ([`settled_line`]).
+#[cfg(any(windows, test))]
+fn settled_free() -> Option<u64> {
+    static FREE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FREE.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_ROOM_FG_FREE_MB").ok()?.trim().parse::<u64>().ok()?;
+        Some(mb.clamp(256, 4096) << 20)
+    })
 }
 
 /// The budget less what is left free for the host's own needs that are
