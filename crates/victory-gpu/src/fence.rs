@@ -195,33 +195,18 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             let _waiter = ActiveWaiterGuard::enter(fence);
             drop(waiters);
             crate::queue::before_sync();
-            crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-            loop {
-                let current = fence.value.load(Ordering::Acquire);
-                if current >= value {
+            // With the relay the thread that lands flights sets the value
+            // once the flights before its signal have landed
+            // (`crate::host::fence_exact`).
+            if crate::host::fence_exact() {
+                let started = std::time::Instant::now();
+                if wait_for_value(fence, value, 100) {
+                    crate::host::fence_waited(started.elapsed().as_micros() as u64);
                     return S_OK;
                 }
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let ms = (deadline - now).as_millis().min(10) as u32;
-                // SAFETY: wait on the atomic u64 until woken by WakeByAddressAll or timeout.
-                unsafe {
-                    windows_sys::Win32::System::Threading::WaitOnAddress(
-                        (&raw const fence.value).cast(),
-                        (&raw const current).cast(),
-                        size_of::<u64>(),
-                        ms.max(1),
-                    );
-                }
-                crate::queue::release_held(false);
             }
-            if fence.value.load(Ordering::Acquire) >= value {
+            crate::host::settle_for_fence();
+            if wait_for_value(fence, value, 250) {
                 return S_OK;
             }
             tracing::warn!(value, "blocking fence wait timed out");
@@ -248,6 +233,34 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     }
     S_OK
 }
+/// Waits up to `ms` milliseconds for `fence` to reach `value`, woken by
+/// [`set`]; queues' held work is let go between looks. Whether it did.
+#[cfg(windows)]
+fn wait_for_value(fence: &Fence, value: u64, ms: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        let current = fence.value.load(Ordering::Acquire);
+        if current >= value {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return fence.value.load(Ordering::Acquire) >= value;
+        }
+        let ms = (deadline - now).as_millis().min(10) as u32;
+        // SAFETY: wait on the atomic u64 until woken by WakeByAddressAll or timeout.
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitOnAddress(
+                (&raw const fence.value).cast(),
+                (&raw const current).cast(),
+                size_of::<u64>(),
+                ms.max(1),
+            );
+        }
+        crate::queue::release_held(false);
+    }
+}
+
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);

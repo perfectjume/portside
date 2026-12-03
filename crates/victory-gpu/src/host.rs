@@ -6095,6 +6095,41 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// With [`relay`] (`VICTORY_FENCE_EXACT=1`; off by default): a blocking
+/// fence wait of the title's first waits for its value alone, not until
+/// everything in the air has landed. The thread that lands flights sets
+/// a fence signal behind flights only after it has landed every flight
+/// before it, in the line's order, so what the title sees when the value
+/// is met is what it saw after a settle up to the signal; the flights sent
+/// after the signal keep flying, as on the console. If the value has not
+/// come within a tenth of a second the wait settles as before.
+///
+/// 3 Dec: in the frame-gen runs the title's threads stood 8.5 ms a frame
+/// in these waits while the card was idle 16 ms of a 38 ms frame.
+pub(crate) fn fence_exact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = relay() && std::env::var_os("VICTORY_FENCE_EXACT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "a blocking fence wait waits for its value, not for every flight in the air (VICTORY_FENCE_EXACT=1)"
+            );
+        }
+        on
+    })
+}
+
+/// A blocking fence wait met without a settle ([`fence_exact`]) that
+/// waited `us` microseconds: counted as a settle for a blocking fence wait,
+/// and its time as waiting for the card, so the frame lines compare.
+pub(crate) fn fence_waited(us: u64) {
+    LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
+    LATE_STATS[WHY_FENCE].fetch_add(1, Ordering::Relaxed);
+    LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
+    LATE_WAITED[WHY_FENCE].fetch_add(us, Ordering::Relaxed);
+    SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+}
+
 /// Releases dynamic descriptor tables on newly landed flights off
 /// `victory-relay` immediately (without waiting for `bury_lag`) and moves
 /// them into `line.landed` for delayed allocator/list recycling.
