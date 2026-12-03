@@ -112,10 +112,11 @@ pub(super) fn message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
 }
 
 fn begin(hwnd: HWND, edge: u32) {
-    let (mut cursor, mut rect, mut client) = (POINT::default(), RECT::default(), RECT::default());
+    let Some(cursor) = cursor() else { return };
+    let (mut rect, mut client) = (RECT::default(), RECT::default());
     // SAFETY: plain queries and the mouse taken by a window of this thread.
     unsafe {
-        if wm::GetCursorPos(&mut cursor) == 0 || wm::GetWindowRect(hwnd, &mut rect) == 0 || wm::GetClientRect(hwnd, &mut client) == 0 {
+        if wm::GetWindowRect(hwnd, &mut rect) == 0 || wm::GetClientRect(hwnd, &mut client) == 0 {
             return;
         }
         SetCapture(hwnd);
@@ -125,6 +126,17 @@ fn begin(hwnd: HWND, edge: u32) {
     let shape = if cw > 0 && ch > 0 { f64::from(cw) / f64::from(ch) } else { 16.0 / 9.0 };
     *lock(&DRAG) = Some(Drag { hwnd: hwnd as usize, edge, cursor: (cursor.x, cursor.y), rect, frame, shape });
     DRAGGING.store(true, Ordering::Relaxed);
+}
+
+/// Where the cursor is (tests: where they put it).
+fn cursor() -> Option<POINT> {
+    #[cfg(test)]
+    if let Some((x, y)) = tests::CURSOR.with(std::cell::Cell::get) {
+        return Some(POINT { x, y });
+    }
+    let mut point = POINT::default();
+    // SAFETY: a plain query.
+    (unsafe { wm::GetCursorPos(&mut point) } != 0).then_some(point)
 }
 
 fn end(release: bool) {
@@ -141,11 +153,7 @@ fn follow(hwnd: HWND) {
     if drag.hwnd != hwnd as usize {
         return;
     }
-    let mut cursor = POINT::default();
-    // SAFETY: a plain query.
-    if unsafe { wm::GetCursorPos(&mut cursor) } == 0 {
-        return;
-    }
+    let Some(cursor) = cursor() else { return };
     let r = dragged(&drag, (cursor.x - drag.cursor.0, cursor.y - drag.cursor.1));
     let flags = wm::SWP_NOZORDER | wm::SWP_NOACTIVATE | if drag.edge == wm::HTCAPTION { wm::SWP_NOSIZE } else { 0 };
     // SAFETY: places a window of this thread.
@@ -265,6 +273,96 @@ fn toggle_full_screen(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The cursor as a test puts it (`None`: the real one).
+        pub(super) static CURSOR: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn rect_of(hwnd: HWND) -> (i32, i32, i32, i32) {
+        let mut r = RECT::default();
+        // SAFETY: a plain query of the test's window.
+        unsafe { wm::GetWindowRect(hwnd, &mut r) };
+        (r.left, r.top, r.right, r.bottom)
+    }
+
+    fn client_of(hwnd: HWND) -> (i32, i32) {
+        let mut r = RECT::default();
+        // SAFETY: a plain query of the test's window.
+        unsafe { wm::GetClientRect(hwnd, &mut r) };
+        (r.right - r.left, r.bottom - r.top)
+    }
+
+    /// A real (hidden) top-level window through the messages a title-bar drag, a border drag,
+    /// the system's move command and F11 bring: the window moves and sizes as the cursor goes,
+    /// no modal loop is entered, and full screen comes back to the same place.
+    #[test]
+    fn a_real_window_is_dragged_sized_and_switched() {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: a plain window of this thread, destroyed at the end.
+        let hwnd = unsafe {
+            wm::CreateWindowExW(0, class.as_ptr(), std::ptr::null(), wm::WS_OVERLAPPEDWINDOW, 100, 100, 1296, 759,
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null())
+        };
+        assert!(!hwnd.is_null());
+        let (cw, ch) = client_of(hwnd);
+        let start = rect_of(hwnd);
+        let put = |x: i32, y: i32| CURSOR.with(|c| c.set(Some((x, y))));
+
+        // The title bar: the window follows the cursor whole, its size kept.
+        put(500, 110);
+        assert_eq!(message(hwnd, wm::WM_NCLBUTTONDOWN, wm::HTCAPTION as usize, 0), Some(0));
+        assert!(dragging());
+        put(550, 90);
+        assert_eq!(message(hwnd, wm::WM_MOUSEMOVE, 0, 0), Some(0));
+        assert_eq!(rect_of(hwnd), (start.0 + 50, start.1 - 20, start.2 + 50, start.3 - 20));
+        assert_eq!(message(hwnd, wm::WM_LBUTTONUP, 0, 0), Some(0));
+        assert!(!dragging());
+        assert_eq!(client_of(hwnd), (cw, ch));
+
+        // The right border: wider, the shape kept, the left and top borders where they were.
+        let before = rect_of(hwnd);
+        put(before.2, 400);
+        message(hwnd, wm::WM_NCLBUTTONDOWN, wm::HTRIGHT as usize, 0);
+        put(before.2 + 320, 400);
+        message(hwnd, wm::WM_MOUSEMOVE, 0, 0);
+        message(hwnd, wm::WM_LBUTTONUP, 0, 0);
+        let (w, h) = client_of(hwnd);
+        assert_eq!(w, cw + 320);
+        assert!((f64::from(w) / f64::from(h) - f64::from(cw) / f64::from(ch)).abs() < 0.01, "{w}x{h} from {cw}x{ch}");
+        assert_eq!((rect_of(hwnd).0, rect_of(hwnd).1), (before.0, before.1));
+
+        // The system's move and size commands and its menu: not entered.
+        for command in [wm::SC_MOVE, wm::SC_SIZE, wm::SC_MOUSEMENU] {
+            assert_eq!(message(hwnd, wm::WM_SYSCOMMAND, command as usize, 0), Some(0));
+        }
+        assert_eq!(message(hwnd, wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, 0), None);
+
+        // F11: borderless over the whole monitor; again: back where it was.
+        let windowed = rect_of(hwnd);
+        assert_eq!(message(hwnd, wm::WM_KEYDOWN, usize::from(VK_F11), 0), Some(0));
+        assert!(full_screen(hwnd));
+        // SAFETY: plain queries.
+        let monitor = unsafe {
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
+            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+            info.rcMonitor
+        };
+        assert_eq!(rect_of(hwnd), (monitor.left, monitor.top, monitor.right, monitor.bottom));
+        // A drag in full screen does nothing.
+        assert_eq!(message(hwnd, wm::WM_NCLBUTTONDOWN, wm::HTCAPTION as usize, 0), Some(0));
+        assert!(!dragging());
+        // Alt+Enter (bit 29: Alt held) back.
+        assert_eq!(message(hwnd, wm::WM_SYSKEYDOWN, usize::from(VK_RETURN), 1 << 29), Some(0));
+        assert!(!full_screen(hwnd));
+        assert_eq!(rect_of(hwnd), windowed);
+        // A held key's repeats don't switch again.
+        assert_eq!(message(hwnd, wm::WM_KEYDOWN, usize::from(VK_F11), 1 << 30), None);
+
+        CURSOR.with(|c| c.set(None));
+        // SAFETY: the test's own window.
+        unsafe { wm::DestroyWindow(hwnd) };
+    }
 
     fn drag(edge: u32) -> Drag {
         // A 1280 x 720 client area with a frame of 16 x 39 at (100, 100).
