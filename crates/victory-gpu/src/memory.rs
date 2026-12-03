@@ -271,6 +271,28 @@ impl Memory {
         })
     }
 
+    /// `VICTORY_AB_FRAMES=<n>`: a translation's two ways of one thing
+    /// (`VICTORY_BVH_PAGE_CACHE=ab`) take turns every n frames. The flag is
+    /// the second dword of the directory's last entry (never filled: its
+    /// number stays 0); a timing run's sums by pipeline carry the way
+    /// (`copystat`).
+    fn ab(&mut self, frame: u64) {
+        static FRAMES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let frames = *FRAMES.get_or_init(|| {
+            std::env::var("VICTORY_AB_FRAMES").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0)
+        });
+        let Some(n) = frames else {
+            return;
+        };
+        let way = ((frame / n) & 1) as u32;
+        let entry = self.entry(u64::from(MEMORY_PAGES) - 1);
+        // SAFETY: the directory's last entry, under the mutex.
+        unsafe { entry.add(1).write_volatile(way) };
+        crate::watch::wrote(entry as usize, 8);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::ab_way(way as u8);
+    }
+
     /// The directory's entry of `page`.
     fn entry(&self, page: u64) -> *mut u32 {
         debug_assert!(page < u64::from(MEMORY_PAGES));
@@ -1284,6 +1306,7 @@ pub(crate) fn ready(
         m.take_faults();
         m.look_again();
         m.report();
+        m.ab(frame);
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
     }

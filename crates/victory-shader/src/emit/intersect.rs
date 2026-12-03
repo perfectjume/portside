@@ -47,6 +47,37 @@ fn second_look() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SECOND_LOOK").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_BVH_PAGE_CACHE`: whether a thread remembers the directory's
+/// entries of the last two pages its node tests looked up (`Lower::
+/// directory_remembered`): `1` on, `ab` on while the host's flag is
+/// (`VICTORY_AB_FRAMES`), otherwise off.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::emit) enum PageCache {
+    Off,
+    On,
+    Ab,
+}
+
+pub(in crate::emit) fn page_cache() -> PageCache {
+    #[cfg(test)]
+    if let Some(p) = PAGE_CACHE_FOR_TESTS.get() {
+        return p;
+    }
+    static AT: std::sync::OnceLock<PageCache> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| match std::env::var("VICTORY_BVH_PAGE_CACHE").as_deref().map(str::trim) {
+        Ok("1") => PageCache::On,
+        Ok("ab") => PageCache::Ab,
+        _ => PageCache::Off,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' [`page_cache`].
+    pub(in crate::emit) static PAGE_CACHE_FOR_TESTS: std::cell::Cell<Option<PageCache>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_BVH_CULL_HUGE=1`: instances whose box reaches past [`cull_limit`] are missed.
 fn cull_huge() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -273,7 +304,8 @@ impl<'a> Lower<'a> {
             let at = self.s.m.select(c, inside, at, outside);
             return (handle, at, inside, slot);
         }
-        let (slot, byte) = self.memory_slot(low, high, guard, false);
+        let remember = page_cache() != PageCache::Off;
+        let (slot, byte) = self.memory_slot_in(low, high, guard, false, remember);
         let mapped = self.page_there.expect("memory says");
         let handle = self.memory_handle(slot);
         (handle, byte, mapped, slot)

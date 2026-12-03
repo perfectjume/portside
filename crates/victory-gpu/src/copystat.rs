@@ -231,12 +231,27 @@ static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(No
 /// their microseconds, and the longest one's.
 static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
 
+/// The way of `VICTORY_AB_FRAMES` the frame runs (`memory`); none: `u8::MAX`.
+static AB_WAY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// The frame runs way `way` of `VICTORY_AB_FRAMES`: a timing run's sums by
+/// pipeline go apart by it (a timing run waits for each submission, so its
+/// commands' times come back in the frame they ran in).
+pub(crate) fn ab_way(way: u8) {
+    AB_WAY.store(way, Relaxed);
+}
+
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
     let us = (ms * 1e3) as u64;
+    let mut key = command_key(op);
+    let way = AB_WAY.load(Relaxed);
+    if way != u8::MAX {
+        key += &format!(" ab={way}");
+    }
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
+    let e = by.get_or_insert_with(HashMap::new).entry(key).or_insert((0, 0, 0));
     e.0 += 1;
     e.1 += us;
     e.2 = e.2.max(us);

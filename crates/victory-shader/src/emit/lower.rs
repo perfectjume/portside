@@ -664,6 +664,8 @@ struct Lower<'a> {
     root_copy: Option<V>,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
+    /// The thread's variables of [`Lower::directory_remembered`], once made.
+    remembered: Option<[V; 6]>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
@@ -5164,6 +5166,7 @@ impl<'a> Lower<'a> {
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
+            remembered: None,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
@@ -6903,9 +6906,15 @@ impl<'a> Lower<'a> {
     /// [`Self::memory`] up to the handle: the view slot of the host copy
     /// holding the address and the byte in it.
     fn memory_slot(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        self.memory_slot_in(lo, hi, guard, store, false)
+    }
+
+    /// [`Self::memory_slot`]; with `remember`, the directory's entry as the
+    /// thread remembers it ([`Self::directory_remembered`]).
+    pub(super) fn memory_slot_in(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, remember: bool) -> (V, V) {
+        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, USER_MEMORY_BASE};
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k16, k8) = (k(self, 16), k(self, 0xFF));
         let low = self.s.m.bin(c, Bin::LShr, lo, k16);
@@ -6919,20 +6928,13 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
         self.s.m.tag(page, Tag::Clamp);
-        let k3 = k(self, 3);
-        let at = self.s.m.bin(c, Bin::Shl, page, k3);
-        let directory = self.s.root_srv_handle(SLOT_MEMORY);
-        let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, 4));
-        let entry = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            res,
-            139,
-            &[directory, at, iu, both, align],
-        );
-        let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
-        let (number, start) = (self.as_int(copy), self.as_int(start));
+        let (number, start) = if remember {
+            self.directory_remembered(page)
+        } else {
+            self.directory_entry(page)
+        };
+        let c = self.cur;
+        let (iu, align) = (self.s.m.undef(i32t), k(self, 4));
         let mask = k(self, !MEMORY_READ_ONLY);
         let copy = self.s.m.bin(c, Bin::And, number, mask);
         // A page without a copy: its number, at a place by the number. In a
@@ -6989,6 +6991,100 @@ impl<'a> Lower<'a> {
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
         (slot, byte)
+    }
+
+    /// The directory's entry of `page` (`shader.rs` `SLOT_MEMORY`): the number
+    /// of the copy holding it (with `MEMORY_READ_ONLY`; 0: none) and its byte
+    /// in that copy.
+    fn directory_entry(&mut self, page: V) -> (V, V) {
+        use super::shader::SLOT_MEMORY;
+        let c = self.cur;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let k3 = self.s.m.i32(3);
+        let at = self.s.m.bin(c, Bin::Shl, page, k3);
+        let directory = self.s.root_srv_handle(SLOT_MEMORY);
+        let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), self.s.m.i32(4));
+        let entry = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[directory, at, iu, both, align],
+        );
+        let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
+        (self.as_int(copy), self.as_int(start))
+    }
+
+    /// [`Self::directory_entry`] as the thread remembers it for the last two
+    /// pages it looked up (`VICTORY_BVH_PAGE_CACHE`, the node tests of a
+    /// ray's walk): a walk reads node after node of one structure (and comes
+    /// back to its top level), and each node's read waited for a read of the
+    /// directory first. The directory changes only between submissions, so
+    /// what a thread found stays right while it runs. The page last found
+    /// is the first entry. With `VICTORY_BVH_PAGE_CACHE=ab` a thread remembers
+    /// only while the host's flag ([`Self::page_cache_flag`]) is on.
+    fn directory_remembered(&mut self, page: V) -> (V, V) {
+        let g = match self.remembered {
+            Some(g) => g,
+            None => {
+                let (none, zero) = (self.s.m.i32(u32::MAX), self.s.m.i32(0));
+                let g = [
+                    self.s.m.private_global("walk.page0", none),
+                    self.s.m.private_global("walk.number0", zero),
+                    self.s.m.private_global("walk.start0", zero),
+                    self.s.m.private_global("walk.page1", none),
+                    self.s.m.private_global("walk.number1", zero),
+                    self.s.m.private_global("walk.start1", zero),
+                ];
+                self.remembered = Some(g);
+                g
+            }
+        };
+        let c = self.cur;
+        let [p0, n0, s0, p1, n1, s1] = g.map(|v| self.s.m.load(c, v));
+        let first = self.s.m.cmp(c, pred::EQ, p0, page);
+        let second = self.s.m.cmp(c, pred::EQ, p1, page);
+        let mut known = self.s.m.bin(c, Bin::Or, first, second);
+        if intersect::page_cache() == intersect::PageCache::Ab {
+            let on = self.page_cache_flag();
+            known = self.s.m.bin(c, Bin::And, known, on);
+        }
+        let yes = self.s.m.bool(true);
+        let unknown = self.s.m.bin(c, Bin::Xor, known, yes);
+        let (n_known, s_known) = (self.s.m.select(c, first, n0, n1), self.s.m.select(c, first, s0, s1));
+        let gate = self.begin_guarded(Some(unknown));
+        let (n_new, s_new) = self.directory_entry(page);
+        let both = self.end_guarded(gate, &[(n_new, n_known), (s_new, s_known)]);
+        let (number, start) = (both[0], both[1]);
+        // The page found first; the other of the two second.
+        let c = self.cur;
+        let (p_other, n_other, s_other) = (
+            self.s.m.select(c, first, p1, p0),
+            self.s.m.select(c, first, n1, n0),
+            self.s.m.select(c, first, s1, s0),
+        );
+        for (v, x) in g.into_iter().zip([page, number, start, p_other, n_other, s_other]) {
+            self.s.m.store(c, v, x);
+        }
+        (number, start)
+    }
+
+    /// The host's flag for `VICTORY_BVH_PAGE_CACHE=ab`: the second dword of
+    /// the directory's last entry (an entry never filled), which the host
+    /// turns on and off every `VICTORY_AB_FRAMES` frames.
+    fn page_cache_flag(&mut self) -> V {
+        use super::shader::{MEMORY_PAGES, SLOT_MEMORY};
+        let c = self.cur;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let directory = self.s.root_srv_handle(SLOT_MEMORY);
+        let at = self.s.m.i32((MEMORY_PAGES - 1) * 8 + 4);
+        let (iu, one, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+        let w = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[directory, at, iu, one, align]);
+        let w = self.s.m.extract(c, w, 0);
+        let w = self.as_int(w);
+        let zero = self.s.m.i32(0);
+        self.s.m.cmp(c, pred::NE, w, zero)
     }
 
     /// The title address in the root view `src` is built around, in a program

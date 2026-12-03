@@ -682,6 +682,21 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
 }
 
 #[test]
+fn a_walk_that_remembers_its_pages_lowers_and_validates() {
+    // `VICTORY_BVH_PAGE_CACHE`: the directory's entries of the last two
+    // pages kept in variables of the thread (internal globals), on or by the
+    // host's flag.
+    for cache in [lower::intersect::PageCache::On, lower::intersect::PageCache::Ab] {
+        let was = lower::intersect::PAGE_CACHE_FOR_TESTS.replace(Some(cache));
+        for wide in [true, false] {
+            let (shader, _) = build(wide, WHOLE).unwrap_or_else(|e| panic!("{cache:?}: {e:?}"));
+            assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
+        }
+        lower::intersect::PAGE_CACHE_FOR_TESTS.set(was);
+    }
+}
+
+#[test]
 fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     // Triangle return mode 0 (bit 24 of dword 3 clear): the last two
     // result dwords would be a triangle id and a hit status.
