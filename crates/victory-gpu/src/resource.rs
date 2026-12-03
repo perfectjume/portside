@@ -2483,7 +2483,39 @@ pub(crate) fn targets_room_kept() -> u64 {
     let (last, since) = targets_seen(last, since, targets, now);
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
-    targets_kept(most, targets, now.saturating_sub(since), settle)
+    static AGAIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let again = *AGAIN.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_AGAIN_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(256 << 20, |mb| mb.min(8192) << 20)
+    });
+    static SETTLED_AT: AtomicU64 = AtomicU64::new(0);
+    let kept = targets_kept(most, targets, now.saturating_sub(since), settle);
+    let (kept, settled_at) = targets_again(kept, targets, SETTLED_AT.load(Relaxed), again);
+    SETTLED_AT.store(settled_at, Relaxed);
+    kept
+}
+
+/// The room kept for targets once a world's targets have settled
+/// ([`targets_kept`] gave nothing; `settled_at`: their bytes then, 0: not
+/// yet): a later growth (a new room's or a cutscene's targets, 64 MiB or
+/// more) keeps at most `again` (`VICTORY_CARD_ROOM_FOR_TARGETS_AGAIN_MB`,
+/// 256; 3,072: the whole reserve again, as before), not the 1.3 GB the
+/// world's first frame needs: the line leaves a GiB or more under the
+/// budget for such targets anyway. 3 Dec walk (bhwalk-1): every new room
+/// kept 1.3 GB for 5 s and new textures waited (27,000 slots, objects
+/// black meanwhile). A fall to half the settled bytes (a world let go) and
+/// the next world's first frame gets the whole reserve again.
+#[cfg(any(windows, test))]
+fn targets_again(kept: u64, targets: u64, settled_at: u64, again: u64) -> (u64, u64) {
+    if kept == 0 {
+        (0, targets)
+    } else if settled_at > 0 && targets >= settled_at / 2 {
+        (kept.min(again), settled_at)
+    } else {
+        (kept, 0)
+    }
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -2591,7 +2623,8 @@ pub(crate) fn room_line(budget: u64) -> u64 {
 }
 
 /// Whether frame generation's own memory is in the card's use by now: it
-/// has shown 240 frames (`VICTORY_TEXTURE_ROOM_FG_SETTLED=0`: never, the
+/// has shown 60 frames (240 until 3 Dec 21:20: the world's first ~10 s
+/// held textures back under the lower line) (`VICTORY_TEXTURE_ROOM_FG_SETTLED=0`: never, the
 /// lower line of `VICTORY_TEXTURE_ROOM_PERCENT` stays for the run, as
 /// before). The launcher's 80 % with frame generation on leaves it the
 /// 1.5 to 2 GB it makes at its first present; once made, those are in the
@@ -2602,7 +2635,7 @@ pub(crate) fn room_line(budget: u64) -> u64 {
 fn framegen_settled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_FG_SETTLED").is_none_or(|v| v != "0"))
-        && crate::streamline::framegen_presents() >= 240
+        && crate::streamline::framegen_presents() >= 60
 }
 
 /// The line once frame generation's memory is in use: the budget less a
@@ -6038,6 +6071,18 @@ float4 lit() : SV_Target { return 1.0; }
         let (last, since) = targets_seen(2400 * MIB, 1_000, 1000 * MIB, 9_000);
         assert_eq!((last, since), (1000 * MIB, 1_000));
         assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
+
+        // After the world's targets settled: a new room's growth keeps at
+        // most `again`; a world let go (half the settled bytes) and the
+        // whole reserve comes back.
+        let again = 256 * MIB;
+        assert_eq!(targets_again(989 * MIB, 2083 * MIB, 0, again), (989 * MIB, 0));
+        assert_eq!(targets_again(0, 1740 * MIB, 0, again), (0, 1740 * MIB));
+        assert_eq!(targets_again(1332 * MIB, 1740 * MIB, 1740 * MIB, again), (256 * MIB, 1740 * MIB));
+        assert_eq!(targets_again(100 * MIB, 1800 * MIB, 1740 * MIB, again), (100 * MIB, 1740 * MIB));
+        assert_eq!(targets_again(2420 * MIB, 652 * MIB, 1740 * MIB, again), (2420 * MIB, 0));
+        // `again` 3,072: as before.
+        assert_eq!(targets_again(1332 * MIB, 1740 * MIB, 1740 * MIB, 3072 * MIB), (1332 * MIB, 1740 * MIB));
     }
 
     /// A placed texture viewed from a later level has a host copy of that
