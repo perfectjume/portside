@@ -165,6 +165,9 @@ struct Memory {
     /// Their addresses in the order they came, and where the sweep is.
     packed_order: Vec<u64>,
     packed_sweep: usize,
+    /// Packed structures a dispatch that starts unpacking one was given
+    /// since their last landing ([`Memory::land`]).
+    unpacking: std::collections::HashSet<u64>,
     /// Places of pages that are free: the copy, the address in the arena.
     free: Vec<(usize, usize)>,
     /// Copies of title buffers the builder may store in.
@@ -207,6 +210,8 @@ struct Stats {
     /// title buffers' copies opened to the builder's stores.
     store_pages: u64,
     opened: u64,
+    /// Geometry records read for leaves unpacked ([`Memory::geometry`]).
+    records: u64,
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -251,6 +256,7 @@ impl Memory {
             packed: HashMap::new(),
             packed_order: Vec::new(),
             packed_sweep: 0,
+            unpacking: std::collections::HashSet::new(),
             free: Vec::new(),
             open: Default::default(),
             faulted: 0,
@@ -390,6 +396,42 @@ impl Memory {
         };
         self.hold(page, at, copy);
         true
+    }
+
+    /// Why [`Memory::map`] gives `page` no place (for `VICTORY_FAULTS_FILE`).
+    fn why_not(&mut self, page: u64) -> &'static str {
+        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 {
+            return "outside";
+        }
+        let at = (page * PAGE) as usize;
+        if !crate::texture::committed(at as *const u8, PAGE as usize) {
+            return "uncommitted";
+        }
+        if crate::watch::writes(at, at + PAGE as usize, true).is_none() {
+            return "unwatched";
+        }
+        let start = page * PAGE;
+        if crate::shadow::in_buffer(start, PAGE).is_some() {
+            let Some(shadow) = crate::shadow::find(start, PAGE) else {
+                return "buffer-unfound";
+            };
+            // SAFETY: a live buffer.
+            let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+            if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+                return "buffer-no-uav";
+            }
+            if self.copies.len() >= COPIES as usize {
+                return "buffer-no-number";
+            }
+            return "buffer-other";
+        }
+        if crate::shadow::small_buffer_in(start, PAGE, BACK) {
+            return "small-buffers";
+        }
+        if self.pages.len() >= MOST {
+            return "most";
+        }
+        "other"
     }
 
     /// Another arena's pages.
@@ -604,6 +646,36 @@ impl Memory {
         Some((packed_len(header)?, header))
     }
 
+    /// Makes ready what the geometry records at `records` name (see
+    /// [`triangles`]): their transforms, indices and vertices.
+    fn geometry(&mut self, records: u64) {
+        let mut table = vec![0u8; RECORD * RECORDS];
+        crate::host::copy_mapped(table.as_mut_ptr(), records as *const u8, table.len(), false);
+        let mut n = 0;
+        for record in table.chunks_exact(RECORD) {
+            let Some(named) = triangles(record) else { break };
+            n += 1;
+            for (at, len) in named {
+                if len != 0 {
+                    self.ready(at, len.min(GEOMETRY));
+                }
+            }
+        }
+        self.stats.records += n as u64;
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+            let first = table.chunks_exact(RECORD).next().map(|r| {
+                let q = |at: usize| u64::from_le_bytes(r[at..at + 8].try_into().unwrap_or_default());
+                let d = |at: usize| u32::from_le_bytes(r[at..at + 4].try_into().unwrap_or_default());
+                format!(
+                    "transform {:#x} formats {}/{} counts {}/{} indices {:#x} vertices {:#x} stride {}",
+                    q(0), d(8), d(12), d(16), d(20), q(24), q(32), q(40)
+                )
+            });
+            tracing::info!(records = %format!("{records:#x}"), n, first = %first.unwrap_or_default(), "title memory by address: geometry of leaves unpacked");
+        }
+    }
+
     /// At the submission of a list whose builder dispatch was given `address`
     /// outside buffers, in the order of its copies: what title memory has
     /// there now goes up. When the dispatch is recorded it may not be there
@@ -623,10 +695,16 @@ impl Memory {
             }
             return;
         };
+        // The title unpacks some structures in place again every 4-9 frames
+        // (2 Dec, rtblog-1: 20 of 89 in 188 frames, one 37 times), each time
+        // from the packed bytes it wrote there again: the same bytes, so no
+        // dword differs from what was taken and only this brings them. Without
+        // it the card unpacked its unpacked copy, into an empty structure.
+        let unpacking = self.unpacking.remove(&address) && unpack_resend();
         if let Some(known) = self.packed.get_mut(&address) {
             let soon = known.frame + AGAIN >= self.frame;
             known.frame = self.frame;
-            if known.header == header && soon {
+            if known.header == header && soon && !unpacking {
                 return;
             }
             if known.header != header {
@@ -768,18 +846,49 @@ impl Memory {
                 }
             }
         }
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let saying = said < 40 || said.is_multiple_of(100);
+        let (a_frame, in_all) = fault_limits();
+        // (Said: the title's pages left without a copy by the limits.)
+        let mut left = 0;
+        let mut file = faults_file().map(|_| String::new());
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
-                made += 1;
-                self.faulted += 1;
-                self.bring(page, page + 1);
+            if self.copy_of(page).is_some() {
+                if let Some(text) = file.as_mut() {
+                    *text += &format!("{} {:#x} had
+", self.frame, page * PAGE);
+                }
+                continue;
             }
+            let what = if made < a_frame && self.faulted < in_all {
+                if self.map(page) {
+                    made += 1;
+                    self.faulted += 1;
+                    self.bring(page, page + 1);
+                    "made"
+                } else {
+                    "not"
+                }
+            } else if (saying || file.is_some()) && self.possible(page) {
+                left += 1;
+                "left"
+            } else {
+                "not"
+            };
+            if let Some(text) = file.as_mut() {
+                let why = if what == "not" { self.why_not(page) } else { "" };
+                *text += &format!("{} {:#x} {what} {why}
+", self.frame, page * PAGE);
+            }
+        }
+        if let (Some(text), Some(f)) = (file, faults_file()) {
+            use std::io::Write;
+            let _ = f.lock().unwrap_or_else(|e| e.into_inner()).write_all(text.as_bytes());
         }
         self.stats.faults += pages.len() as u64;
         // Each is an access that read 0 or was dropped.
-        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if said < 40 || said.is_multiple_of(100) {
+        if saying {
             let some: Vec<String> = pages
                 .iter()
                 .step_by(pages.len().div_ceil(12))
@@ -789,6 +898,8 @@ impl Memory {
                 frame = self.frame,
                 pages = pages.len(),
                 made,
+                left,
+                faulted = self.faulted,
                 held = self.pages.len(),
                 ?some,
                 "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
@@ -858,7 +969,8 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}, for lost stores {}, opened to stores {}",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}, for lost stores {}, opened to stores {}; \
+             {} geometry records",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -882,7 +994,8 @@ impl Memory {
             s.came[3],
             self.faulted,
             s.store_pages,
-            s.opened
+            s.opened,
+            s.records
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -945,6 +1058,98 @@ fn const_ahead() -> u64 {
     *KB.get_or_init(|| {
         std::env::var("VICTORY_MEMORY_CONST_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(1, |kb| (kb << 10).clamp(1, BUILT))
     })
+}
+
+/// Whether a packed structure goes up whole again at each dispatch that starts
+/// unpacking it, however soon after the last (`VICTORY_UNPACK_RESEND=0`: no, as
+/// before 3 Dec 2026). See [`Memory::land`].
+fn unpack_resend() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNPACK_RESEND").is_none_or(|v| v != "0"))
+}
+
+/// Pages taken from the faults, of one frame and in all
+/// (`VICTORY_MEMORY_FAULTS=<of a frame>,<in all>`; [`FAULTS`], [`FAULTS_ALL`]).
+fn fault_limits() -> (usize, usize) {
+    static LIMITS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let v = std::env::var("VICTORY_MEMORY_FAULTS").unwrap_or_default();
+        let mut n = v.split(',').map(|s| s.trim().parse::<usize>().ok());
+        (n.next().flatten().unwrap_or(FAULTS), n.next().flatten().unwrap_or(FAULTS_ALL))
+    })
+}
+
+/// `VICTORY_FAULTS_FILE=<file>`: every page shaders found without a copy, a
+/// line each: frame, page, and what came of it (`made` a copy, `left` by the
+/// limits, `not` the title's, `had` one by then).
+fn faults_file() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| std::env::var_os("VICTORY_FAULTS_FILE").and_then(|f| std::fs::File::create(f).ok()).map(std::sync::Mutex::new))
+        .as_ref()
+}
+
+/// A program of the builder that unpacks a packed structure in place
+/// ([`crate::pipeline`]'s `unpacker`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Unpack {
+    /// None of them.
+    #[default]
+    No,
+    /// `DecompressHeader`, which starts it.
+    Header,
+    /// `LeafRehydration`, which makes the leaves again from the structure's
+    /// triangles: its third root view holds a record a geometry
+    /// ([`triangles`]).
+    Leaves,
+}
+
+/// A geometry record's bytes, as `LeafRehydration` reads them (those of D3D12's
+/// `D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC`): the transform's address, the
+/// index and vertex formats, the index and vertex counts, the indices'
+/// address, the vertices' and their stride.
+const RECORD: usize = 48;
+/// Records looked at, at most (as many as there are in 64 KiB).
+const RECORDS: usize = 1365;
+/// The most made ready of one geometry's indices or vertices.
+const GEOMETRY: u64 = 64 << 20;
+
+/// The title memory a geometry record names (address and bytes of its
+/// transform, its indices and its vertices; 0 bytes: none), or None if
+/// `record` is not one (the first that is not ends the table).
+fn triangles(record: &[u8]) -> Option<[(u64, u64); 3]> {
+    let q = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().unwrap_or_default());
+    let d = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default());
+    let (transform, index_format, vertex_format) = (q(0), d(8), d(12));
+    let (indices, vertices, index_at, vertex_at, stride) = (u64::from(d(16)), u64::from(d(20)), q(24), q(32), q(40));
+    let title = |at: u64| (PAGE..(u64::from(MEMORY_PAGES) - 1) * PAGE).contains(&at);
+    // DXGI_FORMAT_R32_UINT, R16_UINT; the console's packed indices (53, all
+    // the title's: `ReloadTriangles` reads a header of 12 bytes and offsets
+    // from it; taken as at most 4 bytes an index); none.
+    let index_bytes = match index_format {
+        0 => 0,
+        42 | 53 => 4,
+        57 => 2,
+        _ => return None,
+    };
+    if !(1..=130).contains(&vertex_format) || !(1..=1024).contains(&stride) || !title(vertex_at) {
+        return None;
+    }
+    let vertices = if vertices != 0 { vertices * stride } else { PAGE };
+    Some([
+        if transform != 0 && title(transform) { (transform, 48) } else { (0, 0) },
+        if index_bytes != 0 && title(index_at) { (index_at, indices * index_bytes) } else { (0, 0) },
+        // (and the 32 bytes before them: the title's packed format 16, three fields of 24, 24 and 16
+        // bits, keeps its offset, axis order and scale there, which `LeafRehydration` reads)
+        (vertex_at.saturating_sub(32), vertices + 32),
+    ])
+}
+
+/// Whether the geometry of leaves unpacked is made ready
+/// (`VICTORY_UNPACK_GEOMETRY=0`: no, as before 3 Dec 2026). See
+/// [`Memory::geometry`].
+fn geometry_ready() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNPACK_GEOMETRY").is_none_or(|v| v != "0"))
 }
 
 /// `VICTORY_MEMORY_NO_REBRING=1`: see [`Memory::bring`].
@@ -1065,6 +1270,7 @@ pub(crate) fn ready(
     constants: &[u32],
     use_: Use,
     threads: Option<[u32; 3]>,
+    unpacks: Unpack,
 ) -> Option<Ready> {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
@@ -1138,6 +1344,11 @@ pub(crate) fn ready(
         }
         // (Several structures to a page.)
         let mut packed = false;
+        // (Marked whatever named it first in this list: its landing comes at
+        // the list's submission, after this.)
+        if builds && unpacks == Unpack::Header && crate::shadow::in_buffer(at, 1).is_none() && m.possible(at / PAGE) && m.packed_at(at).is_some() {
+            m.unpacking.insert(at);
+        }
         if builds
             && list.first_use(usize::MAX - (3 << 33) - (at >> 8) as usize)
             && crate::shadow::in_buffer(at, 1).is_none()
@@ -1201,6 +1412,21 @@ pub(crate) fn ready(
             }
         }
     }
+    // The geometry the leaves are made from again: read by address from
+    // pointers in its records, which no view names (before 3 Dec 2026 it was
+    // not there at the unpacking of a structure streamed in, and its leaves
+    // were made from zeros: 97% of the unpacked structures empty or broken,
+    // rtload-1 and bar-1).
+    if builds
+        && unpacks == Unpack::Leaves
+        && geometry_ready()
+        && let Some(&records) = addresses.get(2)
+        && list.first_use(usize::MAX - (6 << 40) - (records >> 4) as usize)
+    {
+        let before = held(m);
+        m.geometry(records);
+        came[2] += held(m).saturating_sub(before);
+    }
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
@@ -1234,7 +1460,11 @@ pub(crate) fn ready(
     }
     if first_read {
         list.keep(&m.faults.0);
-        #[cfg(feature = "diagnostics")]
+    }
+    // (The dump in a list that walks structures, before the walk: what the
+    // rays see, not a structure halfway through its build.)
+    #[cfg(feature = "diagnostics")]
+    if use_ == Use::Reads && !addresses.is_empty() && list.first_use(usize::MAX - 0x6e) {
         m.dump(list, addresses);
     }
     #[cfg(feature = "diagnostics")]

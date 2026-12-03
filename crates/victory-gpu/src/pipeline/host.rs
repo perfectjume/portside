@@ -976,6 +976,9 @@ pub(crate) struct HostPipeline {
     /// builder (`XboxBvhBuilder.dll`, matching [`super::is_builder`]).
     #[allow(dead_code)]
     pub(crate) is_builder: bool,
+    /// Precomputed: which of the builder's programs that unpack a packed
+    /// structure it is, if one ([`super::unpacker`]).
+    pub(crate) unpacker: crate::memory::Unpack,
     /// Precomputed: `is_builder && VICTORY_BVH_QUARANTINE=1`, matching
     /// [`super::builder_quarantined`] without re-checking the title pipeline or env.
     #[allow(dead_code)]
@@ -1438,6 +1441,7 @@ impl HostPipeline {
             .iter()
             .any(|s| crate::draw::is_bake_shader_hash(s.shader.hash.as_str()));
         let is_builder = compute.is_some() && super::of_builder(shaders);
+        let unpacker = if is_builder { super::unpacker(shaders) } else { crate::memory::Unpack::No };
         let is_quarantined = is_builder && bvh_quarantine_on();
         let needs_view_heap = bound.iter().any(|s| {
             !s.root_uavs.is_empty() || !s.root_srvs.is_empty() || !s.heap_root_views.is_empty()
@@ -1502,6 +1506,7 @@ impl HostPipeline {
                 reorder_safe_mesh: false,
                 is_bake_shader,
                 is_builder,
+                unpacker,
                 is_quarantined,
                 uav_write_sync,
                 writes_uav,
@@ -1582,6 +1587,7 @@ impl HostPipeline {
                 reorder_safe_mesh,
                 is_bake_shader,
                 is_builder,
+                unpacker,
                 is_quarantined,
                 uav_write_sync,
                 writes_uav,
@@ -1719,6 +1725,7 @@ impl HostPipeline {
             reorder_safe_mesh: false,
             is_bake_shader,
             is_builder,
+            unpacker,
             is_quarantined,
             uav_write_sync,
             writes_uav,

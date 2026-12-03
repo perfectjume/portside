@@ -288,6 +288,27 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     rests: 0,
 });
 
+/// Which of the programs that unpack a packed structure in place `shaders` (a
+/// pipeline of the structure builder) are: `DecompressHeader` starts it, then
+/// come `LeafRehydration` and the `Box32`/`Box16Rehydration` chunks, in one
+/// frame. The title unpacks some structures again every few frames, each time
+/// from the packed bytes it put there again ([`crate::memory`]'s `land`).
+#[cfg(windows)]
+pub(crate) fn unpacker(shaders: &[Arc<Shader>]) -> crate::memory::Unpack {
+    use crate::memory::Unpack;
+    let [shader] = shaders else { return Unpack::No };
+    let has = |name: &[u8]| shader.container.windows(name.len()).any(|w| w == name);
+    if shader.stage != "compute" {
+        Unpack::No
+    } else if has(b"DecompressHeader") {
+        Unpack::Header
+    } else if has(b"LeafRehydration") {
+        Unpack::Leaves
+    } else {
+        Unpack::No
+    }
+}
+
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {

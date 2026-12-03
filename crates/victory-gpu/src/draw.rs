@@ -3134,6 +3134,8 @@ impl State {
         t: &crate::pipeline::Translated,
         compute: bool,
         use_: crate::memory::Use,
+        name: &str,
+        unpacks: crate::memory::Unpack,
     ) -> Option<crate::memory::Ready> {
         let (_, Some(heap)) = self.bound_heap(0)? else {
             return None;
@@ -3163,7 +3165,13 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
+        #[cfg(feature = "diagnostics")]
+        if use_ != crate::memory::Use::Reads {
+            log_builder_dispatch(name, std::ptr::from_ref(list) as usize, &addresses, &written, &constants, t.threads);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = name;
+        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads, unpacks)
     }
 
     /// Resolves and caches the host pipeline for `self.pipeline` on `State`,
@@ -3736,7 +3744,7 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
+                let Some(ready) = self.memory_ready(list, t, compute, use_, &p.name, p.unpacker) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     self.root_cache[side].invalidate();
                     return false;
@@ -5902,6 +5910,9 @@ impl State {
                 list.mark_d3d_cmd();
                 self.root_cache[1].invalidate();
             }
+        }
+        if p.is_builder() {
+            builder_sync(list);
         }
         list.before_gpu_work();
         #[cfg(feature = "diagnostics")]
@@ -9087,6 +9098,61 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
         list.mark_d3d_cmd();
+    }
+}
+
+/// `VICTORY_BUILDER_LOG=<frame>`: from that frame on, the structure builder's
+/// dispatches (pipeline, threads in a group, root views, those written, root
+/// constants, and the first two dwords title memory has at each view outside
+/// buffers), 60,000 of them at most.
+#[cfg(feature = "diagnostics")]
+fn log_builder_dispatch(name: &str, list: usize, addresses: &[u64], written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static FROM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    let Some(from) = *FROM.get_or_init(|| std::env::var("VICTORY_BUILDER_LOG").ok().and_then(|v| v.trim().parse().ok())) else {
+        return;
+    };
+    let frame = crate::frame::current();
+    if frame < from || SAID.fetch_add(1, Ordering::Relaxed) >= 60_000 {
+        return;
+    }
+    let mut heads = String::new();
+    for &at in addresses {
+        if at < 1 << 32 || at & 7 != 0 || crate::shadow::in_buffer(at, 1).is_some() || !crate::texture::committed(at as *const u8, 8) {
+            continue;
+        }
+        let mut b = [0u8; 8];
+        crate::host::copy_mapped(b.as_mut_ptr(), at as *const u8, 8, false);
+        heads += &format!(" {at:#x}={:016x}", u64::from_le_bytes(b));
+    }
+    tracing::info!(
+        "builder dispatch: frame {frame} list {list:x} {name} threads {threads:?} views {addresses:x?} written {written:x?} constants {:x?} heads{heads}",
+        &constants[..constants.len().min(12)]
+    );
+}
+
+/// Before a dispatch of the structure builder: how often the list still had
+/// shader writes no barrier waited for (diag: said every 4,096th builder
+/// dispatch), and with `VICTORY_BUILDER_BARRIER=1` a barrier for them, so that
+/// no step of the builder runs beside the one before it.
+fn builder_sync(list: &crate::host::HostList) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_BUILDER_BARRIER").is_some_and(|v| v == "1"));
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static ALL: AtomicU64 = AtomicU64::new(0);
+        static DIRTY: AtomicU64 = AtomicU64::new(0);
+        let dirty = list.uav_dirty();
+        let n = ALL.fetch_add(1, Relaxed) + 1;
+        let d = DIRTY.fetch_add(u64::from(dirty), Relaxed) + u64::from(dirty);
+        if n.is_multiple_of(4096) {
+            tracing::info!(n, after_unwaited_writes = d, barrier = on, "builder dispatches");
+        }
+    }
+    if on {
+        list.request_sync_uav_barrier();
     }
 }
 
