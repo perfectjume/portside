@@ -453,6 +453,11 @@ fn ngx_evaluate_failed(text: &str) {
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 /// Presents with frame generation on, and frames it showed, in all.
 static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// Presents with frame generation on so far (`resource::room_line`: its memory is in use by then).
+pub(crate) fn framegen_presents() -> u64 {
+    FG_ON_ALL.load(std::sync::atomic::Ordering::Relaxed)
+}
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
 /// Upscalings noted so far (their ids).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -584,16 +589,16 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     if dlss_live && !f.adapter.is_empty() && !dlss_framegen_card(&f.adapter) {
         // An RTX 20 or 30 with DLSS Frame Generation: a mod beside victory.exe (MFG Unlocker,
         // as winmm.dll) answers for the card; how many frames it gives, Streamline says.
-        lines.push("FRAME GEN: DLSS, UNLOCKED BY A MOD (F1 MENU: 2X-6X)".into());
+        lines.push("FRAME GEN: DLSS, UNLOCKED BY A MOD (LAUNCHER: 2X-6X)".into());
         lines.push("NVIDIA DOES NOT SUPPORT IT: IF IT FAILS, REMOVE IT".into());
     } else if dlss_live {
-        lines.push("FRAME GEN: DLSS, SUPPORTED HERE (F1 MENU: 2X-6X)".into());
+        lines.push("FRAME GEN: DLSS, SUPPORTED HERE (LAUNCHER: 2X-6X)".into());
         lines.push("MORE THAN 2X NEEDS AN RTX 50 CARD".into());
     } else if fsr_live {
         lines.push(if no_dlss_fg {
             "USING AMD FSR 3 FRAME GEN INSTEAD: 2X AT MOST".into()
         } else {
-            "FRAME GEN: AMD FSR 3 (CHOSEN IN F1), 2X AT MOST".into()
+            "FRAME GEN: AMD FSR 3 (CHOSEN IN THE LAUNCHER), 2X AT MOST".into()
         });
         lines.push("FSR 3 FRAME GEN NEEDS DLSS UPSCALING (ON)".into());
     } else if f.fsr_needs_dlss {
@@ -601,13 +606,13 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
         lines.push(match f.no_dlss {
             Some(NoDlss::FilesMissing) => "NVIDIA DLSS FILES NOT FOUND (VICTORY_STREAMLINE_DIR)",
             Some(NoDlss::Card) => "THIS CARD HAS NO DLSS UPSCALING",
-            _ => "DLSS UPSCALING IS OFF: TURN IT ON IN F1 > DLSS",
+            _ => "DLSS UPSCALING IS OFF: TURN IT ON IN THE LAUNCHER > DLSS",
         }.into());
     } else if f.fsr_asked && !f.fsr_loaded {
         lines.push("FRAME GEN OFF: AMD FSR 3 FILES NOT FOUND".into());
         lines.push("(AMD FIDELITYFX DLLS, VICTORY_FIDELITYFX_DIR)".into());
     } else if no_dlss_fg {
-        lines.push("F1 > FRAME GEN TYPE > FSR 3 GIVES 2X ON THIS CARD".into());
+        lines.push("LAUNCHER > FRAME GEN TYPE > FSR 3 GIVES 2X ON THIS CARD".into());
     } else if f.dlss_fg_supported {
         lines.push("FRAME GEN: DLSS DID NOT START (SEE THE LOG)".into());
     } else {

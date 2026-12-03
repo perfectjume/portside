@@ -438,6 +438,16 @@ static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The bytes of the card's memory the texture queue leaves free for card
 /// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
 /// the switch off or without card copies.
+///
+/// Once the copies' burst is over (copies alive, and their bytes have not
+/// grown by 64 MiB for `VICTORY_CARD_ROOM_FOR_BUFFERS_SETTLE_MS`, 5,000;
+/// 0: kept for the run, as before) nothing is kept; it is kept again when
+/// they grow by 64 MiB (a new area's burst), for as long again. Kept for
+/// the run, 2.1 GB of a 15 GB budget stayed reserved for copies that never
+/// came while the textures the title named waited for room for minutes
+/// (3 Dec, the user's play: 13,000 slots held back, a house and a hydrant
+/// black in the sun; the waiting textures needed 30 to 150 MB while 1.3 GB
+/// of the card was free).
 pub(crate) fn card_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
@@ -446,7 +456,46 @@ pub(crate) fn card_room_kept() -> u64 {
     // keep their full requested card-buffer budget while 24 GB+ cards do not hold
     // 5-8 GiB idle away from textures.
     const SEEN: u64 = 3 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    let alive = CARD_BYTES[0].load(Ordering::Relaxed);
+    static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let settle = *SETTLE.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_FOR_BUFFERS_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(5_000)
+    });
+    // The copies' bytes at their last change of 64 MiB or more, and when
+    // they last grew by that much (ms; 0: not yet).
+    static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let now = crate::host::now_ms();
+    let (last, since) = buffers_seen(GREW[0].load(Ordering::Relaxed), GREW[1].load(Ordering::Relaxed), alive, now);
+    GREW[0].store(last, Ordering::Relaxed);
+    GREW[1].store(since, Ordering::Relaxed);
+    if buffers_settled(alive, since, now, settle) {
+        return 0;
+    }
+    card_limits().1.min(SEEN).saturating_sub(alive + CARD_REFUSED[1].load(Ordering::Relaxed))
+}
+
+/// [`card_room_kept`]'s record of the copies' bytes (`last`) and of when
+/// they last grew by 64 MiB (`since`, ms; 0: never), with `alive` now: a
+/// fall of 64 MiB lowers the record, a growth of 64 MiB raises it and
+/// restarts the clock.
+fn buffers_seen(last: u64, since: u64, alive: u64, now: u64) -> (u64, u64) {
+    const STEP: u64 = 64 << 20;
+    if alive >= last.saturating_add(STEP) {
+        (alive, now.max(1))
+    } else if alive.saturating_add(STEP) <= last {
+        (alive, since)
+    } else {
+        (last, since)
+    }
+}
+
+/// Whether the copies' burst is over: some are alive, they grew at some
+/// point, and not for `settle` ms since (`settle` 0: never over).
+fn buffers_settled(alive: u64, since: u64, now: u64, settle: u64) -> bool {
+    settle > 0 && alive > 0 && since > 0 && now.saturating_sub(since) >= settle
 }
 
 /// The copies in the card's memory.
@@ -7673,6 +7722,33 @@ mod window_tests {
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
         tail_of, window_of,
     };
+
+    /// The room kept for buffer copies goes once their burst is over, and
+    /// comes back with a new burst.
+    #[test]
+    fn buffer_room_is_given_up_after_the_burst() {
+        use super::{buffers_seen, buffers_settled};
+        const MIB: u64 = 1 << 20;
+        // Nothing made yet: kept.
+        let (last, since) = buffers_seen(0, 0, 0, 1_000);
+        assert_eq!((last, since), (0, 0));
+        assert!(!buffers_settled(0, since, 30_000, 20_000));
+        // The burst: 900 MiB at 5 s; kept until 20 s after it.
+        let (last, since) = buffers_seen(last, since, 900 * MIB, 5_000);
+        assert_eq!((last, since), (900 * MIB, 5_000));
+        assert!(!buffers_settled(900 * MIB, since, 24_999, 20_000));
+        assert!(buffers_settled(900 * MIB, since, 25_000, 20_000));
+        // Small changes do not restart the clock.
+        let (last, since) = buffers_seen(last, since, 930 * MIB, 26_000);
+        assert_eq!((last, since), (900 * MIB, 5_000));
+        assert!(buffers_settled(930 * MIB, since, 26_000, 20_000));
+        // A new burst of 64 MiB or more: kept again for 20 s.
+        let (last, since) = buffers_seen(last, since, 1000 * MIB, 40_000);
+        assert_eq!((last, since), (1000 * MIB, 40_000));
+        assert!(!buffers_settled(1000 * MIB, since, 50_000, 20_000));
+        // Settle 0: kept for the run, as before.
+        assert!(!buffers_settled(1000 * MIB, since, 1_000_000, 0));
+    }
 
     #[test]
     fn card_limits_scale_with_local_vram_budget() {

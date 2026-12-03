@@ -1,16 +1,18 @@
-//! The name the game's window and the F1 menu show: one constant, which
-//! `VICTORY_WINDOW_TITLE` overrides. `victory-hle`'s window hooks put it in
-//! place of the title's own window text (the frame-rate part,
-//! " | VIctory-NVIDIA 43 fps ...", is added after it as before); the F1 menu
-//! (`host/menu.rs`) has it as its heading.
+//! The names the game's window shows: the product's, which
+//! `VICTORY_WINDOW_TITLE` overrides, and the port's ([`LAYER_NAME`]).
+//! `victory-hle`'s window hooks put the product's in place of the title's own
+//! window text; the frame-rate part, " | Portside 43 fps ...", is added after it.
+//! The port is called Portside; it is based on VIctory-NVIDIA (GPL-3.0), whose
+//! name stays in the code, the files and the switches (`VICTORY_*`).
 
 use std::sync::OnceLock;
 
 /// The product's name: the window's title bar and the F1 menu's heading.
 pub const PRODUCT_NAME: &str = "Grand Theft Auto VI";
 
-/// The layer's own name, under the product's in the F1 menu.
-pub const LAYER_NAME: &str = "VIctory";
+/// The port's own name, as the user sees it (the window's frame-rate part,
+/// the launcher, the settings' heading).
+pub const LAYER_NAME: &str = "Portside";
 
 /// [`PRODUCT_NAME`], or `VICTORY_WINDOW_TITLE` when that is set and not blank
 /// (read once).

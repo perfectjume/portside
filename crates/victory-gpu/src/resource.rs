@@ -2449,7 +2449,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 ///
 /// Once the world's targets are made (half of the reserve or more) and
 /// have not grown by 64 MiB for `VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS`
-/// (20,000; 0: kept for the run, as before), nothing is kept: at 1440p the
+/// (5,000, from 3 Dec: 20 s held new textures back after every cutscene; 0: kept for the run), nothing is kept: at 1440p the
 /// targets level off at 2.1-2.9 GB, and the rest of the 3,072 MB (990 MB
 /// at the first world frame, 160-640 MB in play) stayed reserved for
 /// targets that never came while thousands of textures waited for room
@@ -2471,7 +2471,7 @@ pub(crate) fn targets_room_kept() -> u64 {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(20_000)
+            .unwrap_or(5_000)
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
@@ -2583,10 +2583,33 @@ pub(crate) fn room_percent() -> u64 {
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
-        budget / 100 * room_percent()
+        let line = budget / 100 * room_percent();
+        if framegen_settled() { line.max(settled_line(budget)) } else { line }
     } else {
         line_for(budget)
     }
+}
+
+/// Whether frame generation's own memory is in the card's use by now: it
+/// has shown 240 frames (`VICTORY_TEXTURE_ROOM_FG_SETTLED=0`: never, the
+/// lower line of `VICTORY_TEXTURE_ROOM_PERCENT` stays for the run, as
+/// before). The launcher's 80 % with frame generation on leaves it the
+/// 1.5 to 2 GB it makes at its first present; once made, those are in the
+/// use the line is weighed against, and the fifth of the budget was kept
+/// free on top of them (3 Dec, the user's play: 13.3 GB in use of 14.6,
+/// 11.7 GB the line; 13,000 texture slots held back, objects black).
+#[cfg(windows)]
+fn framegen_settled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_FG_SETTLED").is_none_or(|v| v != "0"))
+        && crate::streamline::framegen_presents() >= 240
+}
+
+/// The line once frame generation's memory is in use: the budget less a
+/// GiB or a twelfth of it, whichever is more (13.3 GB of 14.6).
+#[cfg(any(windows, test))]
+fn settled_line(budget: u64) -> u64 {
+    budget.saturating_sub((1u64 << 30).max(budget / 12))
 }
 
 /// The budget less what is left free for the host's own needs that are
@@ -5978,6 +6001,18 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+    }
+
+    /// With frame generation's memory in use, the line leaves a GiB or a
+    /// twelfth of the budget free.
+    #[test]
+    fn settled_line_leaves_a_twelfth_or_a_gib() {
+        const MIB: u64 = 1 << 20;
+        // 14,646 MB: a twelfth (1,220 MB) is more than a GiB.
+        assert_eq!(settled_line(14_646 * MIB), 14_646 * MIB - 14_646 * MIB / 12);
+        // 8 GB: a GiB.
+        assert_eq!(settled_line(8_000 * MIB), 8_000 * MIB - 1024 * MIB);
+        assert_eq!(settled_line(0), 0);
     }
 
     /// The room kept for render targets goes once the world's targets are

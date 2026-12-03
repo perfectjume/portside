@@ -394,6 +394,14 @@ fn live(item: &Item) -> bool {
     item.live || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
 }
 
+/// Whether F1 opens this menu (`VICTORY_F1_MENU=1`). Off by default: the
+/// settings moved to the launcher (3 Dec, the user: "make it so those are in
+/// launcher and not in f1 anymore"); they are read from the same file.
+fn f1_menu_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_F1_MENU").is_some_and(|v| v == "1"))
+}
+
 /// Whether the frame-rate line is shown at the top while the menu is closed
 /// (`VICTORY_FPS_LINE=0`: not; the menu changes it).
 fn fps_line_on() -> &'static AtomicBool {
@@ -1453,6 +1461,11 @@ impl Menu {
                 self.picking = false;
                 self.note.clear();
                 self.changed = true;
+                continue;
+            }
+            // The settings are in the launcher (Portside); F1 opens nothing
+            // unless `VICTORY_F1_MENU=1`.
+            if vk == VK_F1 && !open && !f1_menu_on() {
                 continue;
             }
             if vk == VK_F1 || (open && vk == VK_ESCAPE) {

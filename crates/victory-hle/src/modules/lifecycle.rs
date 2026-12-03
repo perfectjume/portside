@@ -22,6 +22,7 @@ use windows_sys::core::{PCSTR, PCWSTR, w};
 use crate::{HleModule, hle_export};
 
 mod icon;
+mod window;
 
 /// A suspend routine (`quiesced`) or a constrained-change routine
 /// (`constrained`): both take a flag and the title's context.
@@ -492,7 +493,7 @@ fn now_ms() -> u64 {
 /// motion, button or wheel meanwhile (`gameinput`: the mouse device, the mouse and keyboard pad,
 /// the raw camera; and its own window messages, [`PeekMessageA`]).
 pub(super) fn mouse_quiet() -> bool {
-    menu_open() || now_ms() < QUIET_UNTIL_MS.load(Ordering::Acquire)
+    menu_open() || window::dragging() || now_ms() < QUIET_UNTIL_MS.load(Ordering::Acquire)
 }
 
 /// A mouse report from raw input (`gameinput`'s pump, on its thread; `flags` its button flags,
@@ -592,6 +593,14 @@ pub extern "system" fn PeekMessageA(msg: *mut wm::MSG, hwnd: HWND, min: u32, max
             // SAFETY: room for the message; the same window and kind.
             unsafe { wm::PeekMessageA(&mut gone, hwnd, message, message, wm::PM_REMOVE) };
         }
+        // A drag of the window (`window`) follows the mouse by these messages: they are its,
+        // not the title's.
+        if window::dragging() {
+            // SAFETY: a message was written there.
+            let m = unsafe { *msg };
+            window::message(m.hwnd, m.message, m.wParam, m.lParam);
+            continue;
+        }
         if message == wm::WM_MOUSEWHEEL && menu_open() && !victory_core::raw_mouse::raw_input_ready() {
             // SAFETY: as above.
             let wparam = unsafe { (*msg).wParam };
@@ -633,6 +642,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // The window's own move, resize and full screen (no modal loops: `window`).
+    if message != WM_VICTORY
+        && let Some(answer) = window::message(hwnd, message, wparam, lparam)
+    {
+        return answer;
+    }
     if message == WM_VICTORY {
         match wparam {
             ICONS_MADE => {
