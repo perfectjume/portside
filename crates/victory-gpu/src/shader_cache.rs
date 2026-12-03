@@ -132,6 +132,14 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        // And every `VICTORY_*` switch the translator reads, with its value: the
+        // translator's own list, which its build script makes from its source, so a
+        // switch never has to be added here by hand. A switch missing from the
+        // list above was served what a run with it set otherwise had cached
+        // (3 Dec: `VICTORY_ENTRY_LANES=0` got the translations with the entry
+        // lanes; a diagnostics switch's translations, broken, were served to the
+        // runs after it without the switch).
+        bytes.extend_from_slice(&victory_shader::emit::translation_fingerprint());
         bytes
     });
     let mut hash = blake3::Hasher::new();
