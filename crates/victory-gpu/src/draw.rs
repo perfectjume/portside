@@ -1150,10 +1150,22 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: crate::indirect::merge::Rebinds,
+    /// Diagnostics: the dynamic slots counted in [`SENT_HELD`] for this
+    /// list since its submission ([`State::sent`]).
+    #[cfg(feature = "diagnostics")]
+    sent_slots: u64,
 }
+
+/// Diagnostics: the dynamic slots held by lists the title has submitted
+/// and that have not run yet (or wait in a queue), to tell at a lost table
+/// whether the pool is held by submitted lists or by lists still recorded.
+#[cfg(feature = "diagnostics")]
+pub(crate) static SENT_HELD: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for State {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        SENT_HELD.fetch_sub(std::mem::take(&mut self.sent_slots), Ordering::Relaxed);
         if !self.dynamic.is_empty() {
             crate::descriptor::release_dynamic_many(&self.dynamic);
         }
@@ -1161,6 +1173,16 @@ impl Drop for State {
 }
 
 impl State {
+    /// Diagnostics: the list was submitted; its slots count in [`SENT_HELD`]
+    /// until they are given back.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn sent(&mut self) {
+        let held: u64 = self.dynamic.iter().map(|e| u64::from(e.3)).sum();
+        let before = std::mem::replace(&mut self.sent_slots, held);
+        SENT_HELD.fetch_add(held, Ordering::Relaxed);
+        SENT_HELD.fetch_sub(before, Ordering::Relaxed);
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -1169,6 +1191,8 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        SENT_HELD.fetch_sub(std::mem::take(&mut self.sent_slots), Ordering::Relaxed);
         self.cached_pipeline = None;
         self.invalidate_heap_cache();
         self.direct_table_cache.clear();
@@ -2483,10 +2507,19 @@ impl State {
                 .map(|first| (first, want))
                 .or_else(|| (want > n).then(|| host.dynamic(n)).flatten().map(|first| (first, n)))
         };
+        // A short table's last try ([`crate::descriptor::host::last_resort`]).
+        let last = || {
+            (n <= crate::descriptor::host::SMALL_TABLE && crate::descriptor::host::last_resort())
+                .then(|| host.dynamic_last(n))
+                .flatten()
+                .map(|first| (first, n))
+        };
         // Out of slots: first the tables of lists that have run and wait
         // for the helper to give them back (outdoors on the deck the pool
         // ran out: 30-90 indirect draws a frame dropped), then what is in
-        // the air.
+        // the air, then the long tables' kept slots. (Waiting for lists
+        // submitted meanwhile, up to 4 ms, never found room: the slots were
+        // held by lists the title had not submitted yet, steer-22.)
         let Some((first, got)) = take()
             .or_else(|| {
                 (crate::host::reclaim_tables() && crate::host::release_landed_tables()).then(take).flatten()
@@ -2498,6 +2531,7 @@ impl State {
                 }
                 take()
             })
+            .or_else(&last)
         else {
             #[cfg(feature = "diagnostics")]
             {
@@ -2505,6 +2539,7 @@ impl State {
                 add(C::TablesLost, 1);
                 add(C::TablesLostSlots, u64::from(n));
                 add(C::TablesLostFree, u64::from(host.dynamic_free()));
+                add(C::TablesLostSent, SENT_HELD.load(Ordering::Relaxed));
             }
             return None;
         };

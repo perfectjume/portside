@@ -392,7 +392,7 @@ struct DynamicPool {
 /// Tables of up to this many slots are made in the slabs lists carve (the
 /// small zone of [`DynamicPool`]); longer ones are made on their own, in the
 /// big zone first.
-const SMALL_TABLE: u32 = 128;
+pub(crate) const SMALL_TABLE: u32 = 128;
 
 /// The big zone's share of a dynamic pool, in percent
 /// (`VICTORY_DYNAMIC_BIG_SHARE`, 0 to 90; 0: one zone, as before). On the
@@ -513,6 +513,12 @@ impl DynamicPool {
     /// Takes `req` free slots in a row under `next`'s lock: in the big zone
     /// first if `big`, else in the small zone first; the other zone after.
     fn take_locked(&self, next: &mut u32, taken: &mut [u64], req: u32, big: bool) -> Option<u32> {
+        self.take_locked_as(next, taken, req, big, false)
+    }
+
+    /// [`DynamicPool::take_locked`]; `last`: a short table's last try, which
+    /// leaves the long ones a third of what they are kept ([`last_resort`]).
+    fn take_locked_as(&self, next: &mut u32, taken: &mut [u64], req: u32, big: bool, last: bool) -> Option<u32> {
         let (split, end, n) = (self.split as usize, self.dynamic as usize, req as usize);
         let zones = if big { [(split, end), (0, split)] } else { [(0, split), (split, end)] };
         for (lo, hi) in zones {
@@ -521,8 +527,11 @@ impl DynamicPool {
             }
             let in_big = lo == split;
             // The slabs and short tables leave the long ones what they need.
-            if in_big && !big && self.free_big.load(Ordering::Relaxed) < req.saturating_add(self.kept_for_long()) {
-                continue;
+            if in_big && !big {
+                let kept = if last { self.kept_for_long() / 3 } else { self.kept_for_long() };
+                if self.free_big.load(Ordering::Relaxed) < req.saturating_add(kept) {
+                    continue;
+                }
             }
             let short = &self.zone_short[usize::from(in_big)];
             if req >= short.load(Ordering::Relaxed) {
@@ -593,6 +602,64 @@ impl DynamicPool {
         }
         None
     }
+}
+
+impl DynamicPool {
+    /// A short table's last try ([`last_resort`]): exactly `n` slots, where
+    /// the big zone has them beyond a third of what is kept for the long
+    /// tables; the "shortest not found" marks are not trusted (a short table
+    /// refused for the long tables' reserve set them).
+    fn alloc_last(&self, n: u32) -> Option<u32> {
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let (next, taken) = &mut *guard;
+        if n > SMALL_TABLE || self.free.load(Ordering::Relaxed) < n {
+            return None;
+        }
+        self.take_locked_as(next, taken, n, false, true)
+    }
+}
+
+/// Whether a short table that finds no room even after the lists in the air
+/// have run may take slots kept for the long tables, down to a third of
+/// them (`VICTORY_DYNAMIC_LAST_RESORT=0`: not). By the trees beside the
+/// deck 87 short tables a frame (964 slots) were not made with 36,600 slots
+/// free, all kept for long tables (steer-18): 58 draws a frame dropped. There,
+/// in one run, switched on and off: 39 and 86 draws a frame dropped with it,
+/// 258 without; on the deck still none (steer-21). Not all: the pool is then
+/// held by lists the title has recorded and not yet submitted.
+pub(crate) fn last_resort() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_DYNAMIC_LAST_RESORT").is_none_or(|v| v != "0"));
+    #[cfg(feature = "diagnostics")]
+    if on {
+        return !last_switched_off();
+    }
+    on
+}
+
+/// A test switch of diagnostics builds: while the file
+/// `VICTORY_LAST_SWITCH` names exists, [`last_resort`] is off (looked at
+/// once a second; each change logged), so both are measured at one place.
+#[cfg(feature = "diagnostics")]
+fn last_switched_off() -> bool {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicBool;
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LOOKED: AtomicU64 = AtomicU64::new(0);
+    static OFF: AtomicBool = AtomicBool::new(false);
+    let Some(path) = PATH.get_or_init(|| std::env::var_os("VICTORY_LAST_SWITCH").map(Into::into)) else {
+        return false;
+    };
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1000;
+    let last = LOOKED.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 1000 && LOOKED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let off = path.exists();
+        if OFF.swap(off, Ordering::Relaxed) != off {
+            tracing::info!(off, "last-resort switch: short tables may take long tables' kept slots: {}", if off { "OFF" } else { "ON" });
+        }
+    }
+    OFF.load(Ordering::Relaxed)
 }
 
 /// Per-worker thread-local bump slab of contiguous dynamic descriptor slots.
@@ -3495,6 +3562,21 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         Some(self.count + first_rel)
+    }
+
+    /// [`HostHeap::dynamic`]'s last try for a short table ([`last_resort`]):
+    /// exactly `n` slots, which may come from those kept for long tables.
+    pub(crate) fn dynamic_last(&self, n: u32) -> Option<u32> {
+        if self.sampler || n == 0 || n > self.dynamic {
+            return None;
+        }
+        let first = self.pool.alloc_last(n)?;
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::add(crate::copystat::C::DynamicSlots, u64::from(n));
+            crate::copystat::add(crate::copystat::C::TablesLastResort, 1);
+        }
+        Some(self.count + first)
     }
 
     /// Free dynamic slots (diagnostics).
@@ -8935,6 +9017,32 @@ mod changed_records_tests {
         assert_eq!(super::zone_split(1 << 15, 40), 1 << 15);
         assert_eq!(super::zone_split(1 << 18, 0), 1 << 18);
         assert_eq!(super::zone_split(1 << 18, 40), (1 << 18) - 104_857);
+    }
+
+    #[test]
+    fn a_short_tables_last_try_takes_part_of_the_long_tables_reserve() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let pool = super::DynamicPool::with_split(1 << 16, 1 << 15);
+        let (first, got) = pool.alloc_rel(2000, 2000, None, true).expect("a long table");
+        pool.release_rel(first, got);
+        assert_eq!(pool.kept_for_long(), 6000);
+        // Slabs fill the small zone, then the big one down to what is kept.
+        let mut slabs = 0;
+        while pool.alloc_rel(128, 128, None, false).is_some() {
+            slabs += 1;
+        }
+        assert_eq!(slabs, 256 + 209);
+        assert_eq!(pool.free_big.load(Relaxed), 6016);
+        assert!(pool.alloc_rel(100, 100, None, false).is_none());
+        // The last try leaves the long tables a third: 2,000.
+        let mut last = 0;
+        while pool.alloc_last(100).is_some() {
+            last += 1;
+        }
+        assert_eq!(last, 40);
+        assert_eq!(pool.free_big.load(Relaxed), 2016);
+        assert!(pool.alloc_last(129).is_none());
+        assert!(pool.alloc_rel(2000, 2000, None, true).is_some());
     }
 
     #[test]

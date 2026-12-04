@@ -160,9 +160,14 @@ pub(crate) enum C {
     /// list made earlier in the same frame, or in the frame before.
     TablesSameFrame,
     TablesLastFrame,
+    /// At each lost table, the dynamic slots held by submitted lists that
+    /// had not given them back yet (summed).
+    TablesLostSent,
+    /// Short tables made by their last try, in slots kept for long ones.
+    TablesLastResort,
 }
 const COUNTERS: usize = 96;
-const _: () = assert!((C::TablesLastFrame as usize) < COUNTERS);
+const _: () = assert!((C::TablesLastResort as usize) < COUNTERS);
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1257,7 +1262,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
-         refused ({:.0} slots, {:.0} free at a refusal), {:.0} slots taken; tables made {:.0} ({:.0} slots), lost {:.1} ({:.0} slots, {:.0} free then), long {:.0} ({:.0} slots), made before this frame {:.0}, last frame {:.0}; {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
+         refused ({:.0} slots, {:.0} free at a refusal), {:.0} slots taken; tables made {:.0} ({:.0} slots), lost {:.1} ({:.0} slots, {:.0} free then), long {:.0} ({:.0} slots), made before this frame {:.0}, last frame {:.0}, held by sent lists at a loss {:.0}, by last resort {:.1}; {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
          {:.1} submissions, snapshots {:.1} ms, {:.1} MB compared back; sparse reads {:.1} ms; \
          guards {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \
          sleeping {:.1} ms (all threads); ranges of shaders that cannot store to buffers: \
@@ -1279,6 +1284,8 @@ pub(crate) fn log(frames: f64) {
         c[C::BigTableSlots as usize],
         c[C::TablesSameFrame as usize],
         c[C::TablesLastFrame as usize],
+        if c[C::TablesLost as usize] > 0.0 { c[C::TablesLostSent as usize] / c[C::TablesLost as usize] } else { 0.0 },
+        c[C::TablesLastResort as usize],
         c[C::DynamicNs as usize] / 1e6,
         c[C::NoteNs as usize] / 1e6,
         c[C::GpuWrites as usize],
