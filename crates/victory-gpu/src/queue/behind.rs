@@ -2244,13 +2244,36 @@ fn present_gpu_lag() -> Option<u64> {
 /// 26.3/29.3/30.1 without it (`VICTORY_PRESENT_GPU_SYNC` also clears them, at ~20 fps).
 fn line_card_sync() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    let on = *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_LINE_CARD_SYNC").is_some_and(|v| v == "1");
         if on {
             tracing::info!("the line sends a new frame once the card has run the last (VICTORY_LINE_CARD_SYNC=1)");
         }
         on
-    })
+    });
+    on && !line_sync_switched_off()
+}
+
+/// A test switch: while the file `VICTORY_LINE_SYNC_SWITCH` names exists, [`line_card_sync`] is
+/// off (looked at once a second; each change logged), so both ways are measured in one run at
+/// the same places. Unset: the setting alone decides, as before.
+fn line_sync_switched_off() -> bool {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LOOKED: AtomicU64 = AtomicU64::new(0);
+    static OFF: AtomicBool = AtomicBool::new(false);
+    let Some(path) = PATH.get_or_init(|| std::env::var_os("VICTORY_LINE_SYNC_SWITCH").map(Into::into)) else {
+        return false;
+    };
+    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1000;
+    let last = LOOKED.load(Relaxed);
+    if now.saturating_sub(last) >= 1000 && LOOKED.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        let off = path.exists();
+        if OFF.swap(off, Relaxed) != off {
+            tracing::info!(off, "line sync switch: the line sends a new frame once the card has run the last: {}", if off { "OFF" } else { "ON" });
+        }
+    }
+    OFF.load(Relaxed)
 }
 
 /// The last present the line waited behind, and how often the wait ran out (200 ms).

@@ -46,9 +46,30 @@ pub(super) fn on() -> bool {
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
+/// Whether a copy out of title memory in place (`crate::port`, the title's
+/// 32-bit graphics heap the card reads where the title has it) is made by the
+/// card out of that memory at its place in the list (`VICTORY_PLACED_FROM_IN_PLACE`,
+/// on by default; `0`: out of upload memory given the source's bytes at
+/// submission, as before).
+///
+/// At submission is too early for it: nothing tells what the flights in the
+/// air write in place (the skinning passes write anywhere in that heap), nor
+/// what the title's CPU still writes there before the card comes to the copy
+/// (on the console the card reads it then). With the line sync off
+/// (`VICTORY_LINE_CARD_SYNC`) submissions are prepared while the card still
+/// draws the frame before, and a copy made of those bytes put stale data under
+/// a character for one frame (jsync, 4 Dec: Jason's face and arm dark and
+/// speckled, run js-off-3 r099-0101). The card reads the source when it gets
+/// to the copy, as the title's commands say.
+pub(crate) fn from_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_FROM_IN_PLACE").is_none_or(|v| v != "0"))
+}
+
 /// Since the last frame-rate line: copies at their place, their bytes, those
-/// out of a host copy, and texture copies out of one.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// out of a host copy, texture copies out of one, copies out of title memory
+/// in place ([`from_in_place`]), and copies into it (left to submission).
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
@@ -457,6 +478,15 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
     crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
 }
 
+/// The shadow of `[src, src + len)` if it is title memory in place and the
+/// card is to read it at the copy's place ([`from_in_place`]).
+fn in_place_source(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
+    if !from_in_place() {
+        return None;
+    }
+    crate::shadow::peek(src as u64, len as u64).filter(|s| s.in_place())
+}
+
 impl HostList {
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
@@ -467,10 +497,20 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        let Some(to) = crate::shadow::peek(dst as u64, len as u64) else {
             return false;
         };
-        let own = shaders_own(src, len);
+        if to.in_place() {
+            // (Done at submission by the CPU, into title memory the card reads.)
+            STATS[5].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let own_in_place = match shaders_own(src, len) {
+            Some(own) => Some((own, false)),
+            None => in_place_source(src, len).map(|s| (s, true)),
+        };
+        let in_place = own_in_place.as_ref().is_some_and(|o| o.1);
+        let own = own_in_place.map(|o| o.0);
         let scratch = match &own {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64) {
@@ -500,7 +540,13 @@ impl HostList {
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
         if let Some(from) = &own {
-            from.refresh(self, src as u64, len as u64);
+            if in_place {
+                // (Nothing to bring up to date: it is title memory. The list
+                // holds it till it is reset.)
+                self.keep_shadow(from);
+            } else {
+                from.refresh(self, src as u64, len as u64);
+            }
         }
         let dst_ptr = to.buffer.as_raw() as usize;
         if barrier_batch_on() {
@@ -542,7 +588,7 @@ impl HostList {
                 } else {
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, src_off, len as u64) };
                 }
-                STATS[2].fetch_add(1, Ordering::Relaxed);
+                STATS[if in_place { 4 } else { 2 }].fetch_add(1, Ordering::Relaxed);
             }
             (None, Some((from, offset, _))) => unsafe {
                 self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
