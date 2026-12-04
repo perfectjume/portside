@@ -490,10 +490,13 @@ impl DynamicPool {
         self.release_rel_locked(&mut guard, rel, n);
     }
 
-    /// The big zone's slots kept for long tables (under `next`'s lock): one
-    /// and a half times what they asked for lately (about three frames'
-    /// worth, as many as are held), at most half the zone. A place without
-    /// long tables keeps none, and the slabs have the whole pool as before.
+    /// The big zone's slots kept for long tables (under `next`'s lock): three
+    /// times what they asked for lately (three to six frames' worth; two or
+    /// three are held, and the free slots are not all in long runs), at most
+    /// half the zone. A place without long tables keeps none, and the slabs
+    /// have the whole pool as before. (One and a half times lost 1.6 long
+    /// tables a frame on the deck, steer-15; half the zone always, 7e72108,
+    /// 1.2 short ones, steer-14.)
     fn kept_for_long(&self) -> u32 {
         let now = crate::frame::current();
         let then = self.long_frame.swap(now, Ordering::Relaxed);
@@ -504,7 +507,7 @@ impl DynamicPool {
             k => asked >> k,
         };
         self.long_asked.store(asked, Ordering::Relaxed);
-        (asked.saturating_add(asked / 2)).min((self.dynamic - self.split) / 2)
+        asked.saturating_mul(3).min((self.dynamic - self.split) / 2)
     }
 
     /// Takes `req` free slots in a row under `next`'s lock: in the big zone
@@ -8899,20 +8902,20 @@ mod changed_records_tests {
         let (first, _) = pool.alloc_rel(20, 20, None, false).expect("a short table");
         assert!(first < 1 << 15);
         // The small zone full of runs too short: a slab goes to the big zone
-        // while more stay free there than the long tables asked for lately
-        // and half again (200 + 100), not after.
+        // while more stay free there than three times what the long tables
+        // asked for lately (600), not after.
         let (first, _) = pool.alloc_rel(128, 128, None, false).expect("a slab");
         assert!(first >= 1 << 15);
         let mut spilled = 1;
         while pool.alloc_rel(128, 128, None, false).is_some() {
             spilled += 1;
         }
-        // (32,568 free after the long table; each slab needs 128 + 300.)
-        assert_eq!(spilled, 252);
-        // Long tables find what was kept for them: 312 slots, as runs of 128
-        // (where the first loop's probe slab was) and 184 (the zone's end).
-        assert_eq!(pool.free_big.load(std::sync::atomic::Ordering::Relaxed), 312);
-        assert!(pool.alloc_rel(184, 184, None, true).is_some());
+        // (32,568 free after the long table; each slab needs 128 + 600.)
+        assert_eq!(spilled, 249);
+        // Long tables find what was kept for them: 696 slots, as runs of 128
+        // (where the first loop's probe slab was) and 568 (the zone's end).
+        assert_eq!(pool.free_big.load(std::sync::atomic::Ordering::Relaxed), 696);
+        assert!(pool.alloc_rel(568, 568, None, true).is_some());
         assert!(pool.alloc_rel(129, 129, None, true).is_none());
         // Many long tables lately: half the big zone is theirs, no more.
         let pool = super::DynamicPool::with_split(1 << 16, 1 << 15);
