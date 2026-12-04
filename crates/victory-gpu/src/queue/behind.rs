@@ -2276,6 +2276,20 @@ fn line_sync_switched_off() -> bool {
     OFF.load(Relaxed)
 }
 
+/// `VICTORY_LINE_CARD_SYNC_SLACK=<k>` (test switch; unset or 0: none): [`line_card_sync`] lets
+/// the card still run the last `k` submissions begun before the last present while the line
+/// sends the new frame (those are the frame's end: post-processing, the interface, the present).
+fn line_sync_slack() -> u64 {
+    static K: OnceLock<u64> = OnceLock::new();
+    *K.get_or_init(|| {
+        let k = number("VICTORY_LINE_CARD_SYNC_SLACK").map(|n| n as u64).unwrap_or(0);
+        if k > 0 {
+            tracing::info!(k, "the line sync leaves the card the last submissions of a frame (VICTORY_LINE_CARD_SYNC_SLACK)");
+        }
+        k
+    })
+}
+
 /// The last present the line waited behind, and how often the wait ran out (200 ms).
 static LINE_SYNCED: AtomicU64 = AtomicU64::new(0);
 static LINE_SYNC_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
@@ -2288,7 +2302,7 @@ fn line_card_sync_wait() {
     if sent == 0 || LINE_SYNCED.load(Relaxed) >= sent {
         return;
     }
-    let mark = PRESENT_MARKS[(sent % 64) as usize].load(Acquire);
+    let mark = PRESENT_MARKS[(sent % 64) as usize].load(Acquire).saturating_sub(line_sync_slack());
     let began = Instant::now();
     let _waiting = crate::timeline::span("the line waits for the card before a new frame");
     loop {

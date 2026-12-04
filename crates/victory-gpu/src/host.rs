@@ -6171,6 +6171,34 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Whether a fence the title blocks on waits, with the relay, only until it has its value
+/// (`VICTORY_FENCE_WAIT_OWN=1`; off by default: until everything in the air has landed).
+fn fence_wait_own() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_FENCE_WAIT_OWN").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("a fence the title blocks on waits only for the flight that signals it (VICTORY_FENCE_WAIT_OWN=1)");
+        }
+        on
+    })
+}
+
+/// [`settle_for_fence`]; with the relay and [`fence_wait_own`] only until `reached` says the
+/// fence has its value. The relay sets fence signals in order, after the flights before them
+/// have landed (their shaders' writes in title memory), and tells waiters after each landing:
+/// flights sent after the signal are not waited for.
+pub(crate) fn settle_for_fence_until(reached: impl Fn() -> bool) {
+    if !late() {
+        return;
+    }
+    if !(relay() && fence_wait_own()) {
+        settle_now(WHY_FENCE);
+        return;
+    }
+    relay_wait(WHY_FENCE, |line| reached() || (line.line.is_empty() && !line.settling));
+}
+
 /// Whether a list that finds no free dynamic descriptor slots gives back
 /// the tables of lists that have run itself, before and after waiting for
 /// what is in the air, instead of leaving them to the helper

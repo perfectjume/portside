@@ -195,7 +195,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             let _waiter = ActiveWaiterGuard::enter(fence);
             drop(waiters);
             crate::queue::before_sync();
-            crate::host::settle_for_fence();
+            crate::host::settle_for_fence_until(|| fence.value.load(Ordering::Acquire) >= value);
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;
             }
