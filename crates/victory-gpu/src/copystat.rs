@@ -139,9 +139,30 @@ pub(crate) enum C {
     /// (`TEXTURE` / `BUFFER`) vs stage-scoped `GLOBAL` barriers.
     BarrierGroupsTargeted,
     BarrierGroupsScoped,
+    /// Dynamic descriptor slots taken from the pool (slabs whole), the
+    /// pool's free slots summed at each refusal, and the slots refused.
+    DynamicSlots,
+    DynamicFreeAtRefusal,
+    DynamicRefusedSlots,
+    /// Tables a list could not make even after waiting (a draw goes
+    /// without them), their slots, and the pool's free slots then; tables
+    /// made and their slots.
+    TablesLost,
+    TablesLostSlots,
+    TablesLostFree,
+    TablesMade,
+    TablesMadeSlots,
+    /// Dynamic slot requests for tables longer than the slabs (made in the
+    /// big zone first), and their slots.
+    BigTables,
+    BigTableSlots,
+    /// Tables made afresh whose title table, length and records another
+    /// list made earlier in the same frame, or in the frame before.
+    TablesSameFrame,
+    TablesLastFrame,
 }
-const COUNTERS: usize = 80;
-const _: () = assert!((C::BarrierGroupsScoped as usize) < COUNTERS);
+const COUNTERS: usize = 96;
+const _: () = assert!((C::TablesLastFrame as usize) < COUNTERS);
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1236,7 +1257,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \
-         refused, {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
+         refused ({:.0} slots, {:.0} free at a refusal), {:.0} slots taken; tables made {:.0} ({:.0} slots), lost {:.1} ({:.0} slots, {:.0} free then), long {:.0} ({:.0} slots), made before this frame {:.0}, last frame {:.0}; {:.1} ms searching; notes {:.1} ms; shader-written ranges: {:.0} steps in \
          {:.1} submissions, snapshots {:.1} ms, {:.1} MB compared back; sparse reads {:.1} ms; \
          guards {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \
          sleeping {:.1} ms (all threads); ranges of shaders that cannot store to buffers: \
@@ -1246,6 +1267,18 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::PipelineWaitUs as usize]),
         c[C::DynamicAsked as usize],
         c[C::DynamicRefused as usize],
+        c[C::DynamicRefusedSlots as usize],
+        if c[C::DynamicRefused as usize] > 0.0 { c[C::DynamicFreeAtRefusal as usize] / c[C::DynamicRefused as usize] } else { 0.0 },
+        c[C::DynamicSlots as usize],
+        c[C::TablesMade as usize],
+        c[C::TablesMadeSlots as usize],
+        c[C::TablesLost as usize],
+        c[C::TablesLostSlots as usize],
+        if c[C::TablesLost as usize] > 0.0 { c[C::TablesLostFree as usize] / c[C::TablesLost as usize] } else { 0.0 },
+        c[C::BigTables as usize],
+        c[C::BigTableSlots as usize],
+        c[C::TablesSameFrame as usize],
+        c[C::TablesLastFrame as usize],
         c[C::DynamicNs as usize] / 1e6,
         c[C::NoteNs as usize] / 1e6,
         c[C::GpuWrites as usize],

@@ -6095,14 +6095,62 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Whether a list that finds no free dynamic descriptor slots gives back
+/// the tables of lists that have run itself, before and after waiting for
+/// what is in the air, instead of leaving them to the helper
+/// ([`release_landed_tables`]; `VICTORY_RECLAIM_TABLES=0`: not).
+pub(crate) fn reclaim_tables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_RECLAIM_TABLES").is_none_or(|v| v != "0"));
+    #[cfg(feature = "diagnostics")]
+    if on {
+        return !reclaim_switched_off();
+    }
+    on
+}
+
+/// A test switch of diagnostics builds: while the file `VICTORY_RECLAIM_SWITCH`
+/// names exists, [`reclaim_tables`] is off (looked at once a second; each
+/// change logged), so both ways are measured in one run at one place.
+#[cfg(feature = "diagnostics")]
+fn reclaim_switched_off() -> bool {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(path) = PATH.get_or_init(|| std::env::var_os("VICTORY_RECLAIM_SWITCH").map(Into::into)) else {
+        return false;
+    };
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1000;
+    let last = LOOKED.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 1000
+        && LOOKED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        let off = path.exists();
+        if OFF.swap(off, Ordering::Relaxed) != off {
+            tracing::info!(off, "reclaim switch: landed tables given back by the list that finds no slots: {}", if off { "OFF" } else { "ON" });
+        }
+    }
+    OFF.load(Ordering::Relaxed)
+}
+
+/// Gives back now the dynamic descriptor slots of flights that landed and
+/// wait for the helper to do it ([`release_newly_landed`]): whether there
+/// were any. For a recording thread that found no free slots; it holds no
+/// lock these take (the line's, the heaps', the pool's).
+pub(crate) fn release_landed_tables() -> bool {
+    release_newly_landed()
+}
+
 /// Releases dynamic descriptor tables on newly landed flights off
 /// `victory-relay` immediately (without waiting for `bury_lag`) and moves
-/// them into `line.landed` for delayed allocator/list recycling.
-fn release_newly_landed() {
+/// them into `line.landed` for delayed allocator/list recycling: whether
+/// there were any.
+fn release_newly_landed() -> bool {
     let mut batch = {
         let mut line = line();
         if line.newly_landed.is_empty() {
-            return;
+            return false;
         }
         std::mem::take(&mut line.newly_landed)
     };
@@ -6112,6 +6160,7 @@ fn release_newly_landed() {
         }
     }
     line().landed.extend(batch);
+    true
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as

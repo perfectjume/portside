@@ -1771,6 +1771,55 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// Why the last draw on this thread could not be prepared ([`note_failed`]).
+    static FAILED: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// Notes why a draw's preparation fails (diagnostics: named where an
+/// indirect draw is dropped for it; outdoors some 50 a frame were, as
+/// "prepare failed", 4 Dec).
+#[cfg(feature = "diagnostics")]
+fn note_failed(why: &'static str) {
+    FAILED.with(|f| f.set(why));
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+fn note_failed(_: &'static str) {}
+
+/// [`note_failed`]'s last reason on this thread, taken.
+/// Counts a table made afresh that another list made earlier in this frame
+/// or in the last (diagnostics: what sharing tables between lists could save).
+#[cfg(feature = "diagnostics")]
+fn note_table_made(key: (u64, u32, u64)) {
+    type Seen = std::collections::HashSet<(u64, u32, u64)>;
+    static SEEN: std::sync::Mutex<(u64, Option<Seen>, Option<Seen>)> = std::sync::Mutex::new((0, None, None));
+    let frame = crate::frame::current();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, cur, prev) = &mut *seen;
+    if *at != frame {
+        *prev = if *at + 1 == frame { cur.take() } else { None };
+        *cur = Some(Seen::default());
+        *at = frame;
+    }
+    if prev.as_ref().is_some_and(|p| p.contains(&key)) {
+        crate::copystat::add(crate::copystat::C::TablesLastFrame, 1);
+    }
+    if !cur.get_or_insert_with(Seen::default).insert(key) {
+        crate::copystat::add(crate::copystat::C::TablesSameFrame, 1);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn take_failed() -> &'static str {
+    match FAILED.with(|f| f.replace("")) {
+        "" => "not named",
+        why => why,
+    }
+}
+
 /// Slots held back for room shown blurred instead (a host copy with fewer
 /// levels, or one of the texture's smallest levels made for them:
 /// `crate::resource::held_blur`), since the start.
@@ -2418,33 +2467,55 @@ impl State {
             let first = self.dynamic_slab.2;
             self.dynamic_slab.2 += n;
             self.dynamic_slab.3 -= n;
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::TablesMade, 1);
+                crate::copystat::add(crate::copystat::C::TablesMadeSlots, u64::from(n));
+            }
             return Some(first);
         }
         if self.dynamic_slab.3 > 0 {
             self.trim_dynamic_slab_on(Some((heap_ptr, host)));
         }
         let want = n.max(Self::DYNAMIC_SLAB);
-        let (first, got) = if let Some(first) = host.dynamic(want) {
-            (first, want)
-        } else if want > n
-            && let Some(first) = host.dynamic(n)
-        {
-            (first, n)
-        } else {
-            crate::host::settle_for_fence();
-            if let Some(first) = host.dynamic(want) {
-                (first, want)
-            } else if want > n
-                && let Some(first) = host.dynamic(n)
+        let take = || {
+            host.dynamic(want)
+                .map(|first| (first, want))
+                .or_else(|| (want > n).then(|| host.dynamic(n)).flatten().map(|first| (first, n)))
+        };
+        // Out of slots: first the tables of lists that have run and wait
+        // for the helper to give them back (outdoors on the deck the pool
+        // ran out: 30-90 indirect draws a frame dropped), then what is in
+        // the air.
+        let Some((first, got)) = take()
+            .or_else(|| {
+                (crate::host::reclaim_tables() && crate::host::release_landed_tables()).then(take).flatten()
+            })
+            .or_else(|| {
+                crate::host::settle_for_fence();
+                if crate::host::reclaim_tables() {
+                    crate::host::release_landed_tables();
+                }
+                take()
+            })
+        else {
+            #[cfg(feature = "diagnostics")]
             {
-                (first, n)
-            } else {
-                return None;
+                use crate::copystat::{C, add};
+                add(C::TablesLost, 1);
+                add(C::TablesLostSlots, u64::from(n));
+                add(C::TablesLostFree, u64::from(host.dynamic_free()));
             }
+            return None;
         };
         self.dynamic.push((heap_ptr, host_id, first, got));
         if got > n {
             self.dynamic_slab = (heap_ptr, host_id, first + n, got - n);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::add(crate::copystat::C::TablesMade, 1);
+            crate::copystat::add(crate::copystat::C::TablesMadeSlots, u64::from(n));
         }
         Some(first)
     }
@@ -3420,12 +3491,15 @@ impl State {
         mesh: bool,
         out_payload: Option<&mut Option<crate::indirect::merge::MultiPayload>>,
     ) -> bool {
+        note_failed("");
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            note_failed("its shader is skipped (VICTORY_SKIP_PIPELINES)");
             return false;
         }
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
+            note_failed("a pipeline of another kind");
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
@@ -3522,6 +3596,7 @@ impl State {
                 let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                     self.bound_ib = None;
                     self.ib_clean = false;
+                    note_failed("its index buffer is not in a title buffer");
                     return false;
                 };
                 shadow.refresh(list, v.address, u64::from(v.size));
@@ -3621,6 +3696,7 @@ impl State {
         compute: bool,
         mut out_payload: Option<&mut Option<crate::indirect::merge::MultiPayload>>,
     ) -> bool {
+        note_failed("");
         let l = &list.list;
         let side = usize::from(compute);
         // Textures picked by index, before anything asks for them.
@@ -3755,6 +3831,7 @@ impl State {
             if !made.is_empty() && made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 self.root_cache[side].invalidate();
+                note_failed("a descriptor table found no free slots");
                 return false;
             }
             if is_ambient {
@@ -3776,6 +3853,7 @@ impl State {
                 let Some(ready) = self.memory_ready(list, t, compute, use_, &p.name, p.unpacker) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     self.root_cache[side].invalidate();
+                    note_failed("it reads title memory by address without a view heap");
                     return false;
                 };
                 Some(ready)
@@ -3799,6 +3877,7 @@ impl State {
                     self.resolve_heap_root_view(list, address, is_uav, biased, writes)
                 else {
                     self.root_cache[side].invalidate();
+                    note_failed("a root view in the heap not resolved");
                     return false;
                 };
                 resolved_heap_views.push(slot, is_uav, index, bias);
@@ -3964,6 +4043,7 @@ impl State {
                     if bounded {
                         if !self.root_srv_table(list, None, param, compute, false) {
                             self.root_cache[side].invalidate();
+                            note_failed("an unset root view's table not made");
                             return false;
                         }
                     } else {
@@ -3976,6 +4056,7 @@ impl State {
                 if bounded {
                     if !self.root_srv_table(list, Some(address), param, compute, biased) {
                         self.root_cache[side].invalidate();
+                        note_failed("a root view's table not made");
                         return false;
                     }
                     continue;
@@ -4037,6 +4118,7 @@ impl State {
                 };
                 let Some(direct_gpu) = self.root_uav(list, address, param, compute, writes) else {
                     self.root_cache[side].invalidate();
+                    note_failed("a root UAV not made");
                     return false;
                 };
                 if payload_ok && !bounded {
@@ -7172,6 +7254,8 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            #[cfg(feature = "diagnostics")]
+            note_table_made(key);
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
@@ -8273,7 +8357,8 @@ impl State {
                 _ => false,
             };
             if !ran {
-                why("prepare failed");
+                #[cfg(feature = "diagnostics")]
+                why(&format!("prepare failed: {}", take_failed()));
                 return false;
             }
             // Flush all transitions / barriers queued during bind/prepare in one
