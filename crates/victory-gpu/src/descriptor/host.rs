@@ -368,8 +368,17 @@ struct DynamicPool {
     /// Where the search in the big zone starts (changed under `next`'s lock).
     next_big: std::sync::atomic::AtomicU32,
     /// How many slots of the big zone are free (changed under `next`'s
-    /// lock): the rest of the slabs go there only while more than half are.
+    /// lock): slabs and short tables go there only while more stay free
+    /// than the long tables may need ([`DynamicPool::kept_for_long`]).
     free_big: std::sync::atomic::AtomicU32,
+    /// Slots long tables asked for lately, halved each frame (under
+    /// `next`'s lock), and the frame it was last halved in.
+    long_asked: std::sync::atomic::AtomicU32,
+    long_frame: AtomicU64,
+    /// Per zone (small, big): the shortest run not found in it since it
+    /// last got slots back (under `next`'s lock; `u32::MAX`: none), so a
+    /// full zone is not searched again for every slab.
+    zone_short: [std::sync::atomic::AtomicU32; 2],
     /// How many dynamic slots are free in `next` (changed under `next`'s lock).
     free: std::sync::atomic::AtomicU32,
     /// The shortest table that found no run of free slots since slots were
@@ -438,6 +447,9 @@ impl DynamicPool {
             next: Mutex::new((0, vec![0u64; (dynamic as usize).div_ceil(64)])),
             next_big: std::sync::atomic::AtomicU32::new(split.min(dynamic)),
             free_big: std::sync::atomic::AtomicU32::new(dynamic - split.min(dynamic)),
+            long_asked: std::sync::atomic::AtomicU32::new(0),
+            long_frame: AtomicU64::new(0),
+            zone_short: [const { std::sync::atomic::AtomicU32::new(u32::MAX) }; 2],
             free: std::sync::atomic::AtomicU32::new(dynamic),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             too_long_big: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -447,9 +459,14 @@ impl DynamicPool {
     /// `given` slots from relative slot `at` were given back: counted for the
     /// big zone if they lie in it (a run never spans both zones).
     fn gave_back(&self, at: usize, given: u32) {
-        if given > 0 && at >= self.split as usize {
+        if given == 0 {
+            return;
+        }
+        let in_big = at >= self.split as usize;
+        if in_big {
             self.free_big.fetch_add(given, Ordering::Relaxed);
         }
+        self.zone_short[usize::from(in_big)].store(u32::MAX, Ordering::Relaxed);
     }
 
     fn release_rel_locked(&self, guard: &mut (u32, Vec<u64>), rel: u32, n: u32) {
@@ -473,6 +490,23 @@ impl DynamicPool {
         self.release_rel_locked(&mut guard, rel, n);
     }
 
+    /// The big zone's slots kept for long tables (under `next`'s lock): one
+    /// and a half times what they asked for lately (about three frames'
+    /// worth, as many as are held), at most half the zone. A place without
+    /// long tables keeps none, and the slabs have the whole pool as before.
+    fn kept_for_long(&self) -> u32 {
+        let now = crate::frame::current();
+        let then = self.long_frame.swap(now, Ordering::Relaxed);
+        let asked = self.long_asked.load(Ordering::Relaxed);
+        let asked = match now.saturating_sub(then) {
+            0 => asked,
+            k if k >= 32 => 0,
+            k => asked >> k,
+        };
+        self.long_asked.store(asked, Ordering::Relaxed);
+        (asked.saturating_add(asked / 2)).min((self.dynamic - self.split) / 2)
+    }
+
     /// Takes `req` free slots in a row under `next`'s lock: in the big zone
     /// first if `big`, else in the small zone first; the other zone after.
     fn take_locked(&self, next: &mut u32, taken: &mut [u64], req: u32, big: bool) -> Option<u32> {
@@ -483,26 +517,29 @@ impl DynamicPool {
                 continue;
             }
             let in_big = lo == split;
-            // The slabs and short tables leave half the big zone to the
-            // long ones.
-            if in_big && !big && self.free_big.load(Ordering::Relaxed) < req.saturating_add((self.dynamic - self.split) / 2) {
+            // The slabs and short tables leave the long ones what they need.
+            if in_big && !big && self.free_big.load(Ordering::Relaxed) < req.saturating_add(self.kept_for_long()) {
+                continue;
+            }
+            let short = &self.zone_short[usize::from(in_big)];
+            if req >= short.load(Ordering::Relaxed) {
                 continue;
             }
             let cursor = if in_big { self.next_big.load(Ordering::Relaxed) as usize } else { *next as usize };
-            if let Some(first) = find_free_run_in(taken, lo, hi, cursor, n) {
-                set_bits(taken, first, n);
-                self.free.fetch_sub(req, Ordering::Relaxed);
-                if in_big {
-                    self.free_big.fetch_sub(req, Ordering::Relaxed);
-                }
-                let after = if first + n >= hi { lo } else { first + n } as u32;
-                if in_big {
-                    self.next_big.store(after, Ordering::Relaxed);
-                } else {
-                    *next = after;
-                }
-                return Some(first as u32);
+            let Some(first) = find_free_run_in(taken, lo, hi, cursor, n) else {
+                short.fetch_min(req, Ordering::Relaxed);
+                continue;
+            };
+            set_bits(taken, first, n);
+            self.free.fetch_sub(req, Ordering::Relaxed);
+            let after = if first + n >= hi { lo } else { first + n } as u32;
+            if in_big {
+                self.free_big.fetch_sub(req, Ordering::Relaxed);
+                self.next_big.store(after, Ordering::Relaxed);
+            } else {
+                *next = after;
             }
+            return Some(first as u32);
         }
         None
     }
@@ -525,6 +562,10 @@ impl DynamicPool {
             self.release_rel_locked(&mut guard, rel, rem);
         }
         let (next, taken) = &mut *guard;
+        if big {
+            self.kept_for_long();
+            self.long_asked.fetch_add(min_n, Ordering::Relaxed);
+        }
         let free = self.free.load(Ordering::Relaxed);
         let shortest = if big { &self.too_long_big } else { &self.too_long };
         let too_long = shortest.load(Ordering::Relaxed);
@@ -8858,17 +8899,35 @@ mod changed_records_tests {
         let (first, _) = pool.alloc_rel(20, 20, None, false).expect("a short table");
         assert!(first < 1 << 15);
         // The small zone full of runs too short: a slab goes to the big zone
-        // while more than half of it is free, not after.
+        // while more stay free there than the long tables asked for lately
+        // and half again (200 + 100), not after.
         let (first, _) = pool.alloc_rel(128, 128, None, false).expect("a slab");
         assert!(first >= 1 << 15);
         let mut spilled = 1;
         while pool.alloc_rel(128, 128, None, false).is_some() {
             spilled += 1;
         }
-        // (32,568 free after the long table; each slab needs 128 + 16,384.)
-        assert_eq!(spilled, 126);
-        // Long tables still find the half kept for them.
-        assert!(pool.alloc_rel(4000, 4000, None, true).is_some());
+        // (32,568 free after the long table; each slab needs 128 + 300.)
+        assert_eq!(spilled, 252);
+        // Long tables find what was kept for them: 312 slots, as runs of 128
+        // (where the first loop's probe slab was) and 184 (the zone's end).
+        assert_eq!(pool.free_big.load(std::sync::atomic::Ordering::Relaxed), 312);
+        assert!(pool.alloc_rel(184, 184, None, true).is_some());
+        assert!(pool.alloc_rel(129, 129, None, true).is_none());
+        // Many long tables lately: half the big zone is theirs, no more.
+        let pool = super::DynamicPool::with_split(1 << 16, 1 << 15);
+        for _ in 0..8 {
+            let (first, got) = pool.alloc_rel(2000, 2000, None, true).expect("a long table");
+            pool.release_rel(first, got);
+        }
+        assert_eq!(pool.kept_for_long(), 1 << 14);
+        let mut slabs = 0;
+        while pool.alloc_rel(128, 128, None, false).is_some() {
+            slabs += 1;
+        }
+        // The whole small zone (256 slabs), then 128 in the big zone.
+        assert_eq!(slabs, 256 + 128);
+        assert!(pool.alloc_rel(16_000, 16_000, None, true).is_some());
         // One zone, as before, for pools too small to share or no share.
         assert_eq!(super::zone_split(1 << 15, 40), 1 << 15);
         assert_eq!(super::zone_split(1 << 18, 0), 1 << 18);
@@ -10550,9 +10609,16 @@ mod tests {
         );
     }
 
+    /// The heap with its dynamic slots as one zone, as these tests of the
+    /// search inside a zone expect (the zones: `long_tables_find_room_in_the_big_zone`).
+    fn one_zone(mut heap: HostHeap) -> HostHeap {
+        heap.pool = std::sync::Arc::new(DynamicPool::with_split(heap.dynamic, heap.dynamic));
+        heap
+    }
+
     #[test]
     fn dynamic_slots_are_held_until_released() {
-        let Some(heap) = HostHeap::new(false, 4) else {
+        let Some(heap) = HostHeap::new(false, 4).map(one_zone) else {
             return; // no host GPU
         };
         let a = heap.dynamic(heap.dynamic - 100).unwrap();
@@ -10585,7 +10651,7 @@ mod tests {
 
     #[test]
     fn dynamic_search_can_find_a_run_across_the_cursor() {
-        let Some(heap) = HostHeap::new(false, 4) else {
+        let Some(heap) = HostHeap::new(false, 4).map(one_zone) else {
             eprintln!("no host descriptor heap; skipped");
             return;
         };
