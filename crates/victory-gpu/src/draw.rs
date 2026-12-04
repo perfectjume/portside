@@ -2525,6 +2525,23 @@ impl State {
                 (crate::host::reclaim_tables() && crate::host::release_landed_tables()).then(take).flatten()
             })
             .or_else(|| {
+                // The next landing at a time, no more of them than flights
+                // in the air now (each lands one or more), then everything
+                // as before.
+                if crate::host::tables_settle_some() {
+                    for _ in 0..crate::host::flights_in_air().min(64) {
+                        let more = crate::host::settle_some_for_tables();
+                        if crate::host::reclaim_tables() {
+                            crate::host::release_landed_tables();
+                        }
+                        if let Some(got) = take() {
+                            return Some(got);
+                        }
+                        if !more {
+                            return None;
+                        }
+                    }
+                }
                 crate::host::settle_for_fence();
                 if crate::host::reclaim_tables() {
                     crate::host::release_landed_tables();

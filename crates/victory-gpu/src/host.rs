@@ -6134,6 +6134,72 @@ fn reclaim_switched_off() -> bool {
     OFF.load(Ordering::Relaxed)
 }
 
+/// Landings the relay has done ([`relay`]), for [`settle_some_for_tables`].
+static LANDINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a list that finds no free dynamic descriptor slots waits for
+/// the next landing at a time ([`settle_some_for_tables`]) instead of for
+/// everything in the air (`VICTORY_TABLES_SETTLE_SOME=0`: everything). By
+/// the trees beside the deck the recording threads waited for the card
+/// 16-17 ms a frame in 1.3-1.5 such settles (steer-22; on the deck none).
+pub(crate) fn tables_settle_some() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_TABLES_SETTLE_SOME").is_none_or(|v| v != "0"));
+    #[cfg(feature = "diagnostics")]
+    if on {
+        return !settle_some_switched_off();
+    }
+    on && relay()
+}
+
+/// A test switch of diagnostics builds: while the file
+/// `VICTORY_SETTLE_SOME_SWITCH` names exists, [`tables_settle_some`] is off
+/// (looked at once a second; each change logged).
+#[cfg(feature = "diagnostics")]
+fn settle_some_switched_off() -> bool {
+    use std::sync::atomic::AtomicBool;
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static OFF: AtomicBool = AtomicBool::new(false);
+    if !relay() {
+        return true;
+    }
+    let Some(path) = PATH.get_or_init(|| std::env::var_os("VICTORY_SETTLE_SOME_SWITCH").map(Into::into)) else {
+        return false;
+    };
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1000;
+    let last = LOOKED.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 1000 && LOOKED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let off = path.exists();
+        if OFF.swap(off, Ordering::Relaxed) != off {
+            tracing::info!(off, "settle-some switch: a list without dynamic slots waits for the next landing, not all: {}", if off { "OFF" } else { "ON" });
+        }
+    }
+    OFF.load(Ordering::Relaxed)
+}
+
+/// For a recording thread that found no free dynamic descriptor slots
+/// ([`tables_settle_some`], with the relay): waits until the relay has
+/// landed flights once more, or nothing is in the air, instead of for
+/// everything in the air; the submitting thread is not held meanwhile.
+/// Whether anything is still in the air.
+pub(crate) fn settle_some_for_tables() -> bool {
+    if !late() {
+        return false;
+    }
+    let seen = LANDINGS.load(Ordering::Acquire);
+    relay_wait(WHY_FENCE, |line| (line.line.is_empty() && !line.settling) || LANDINGS.load(Ordering::Acquire) != seen);
+    let line = line();
+    !(line.line.is_empty() && !line.settling)
+}
+
+/// How many flights are in the air now (for [`settle_some_for_tables`]'s
+/// callers: they wait for no more landings than that).
+pub(crate) fn flights_in_air() -> usize {
+    line().line.iter().filter(|item| matches!(item, Late::Run(_))).count()
+}
+
 /// Gives back now the dynamic descriptor slots of flights that landed and
 /// wait for the helper to do it ([`release_newly_landed`]): whether there
 /// were any. For a recording thread that found no free slots; it holds no
@@ -8977,6 +9043,7 @@ impl Host {
             } else {
                 kept.extend(landed);
             }
+            LANDINGS.fetch_add(1, Ordering::Release);
             in_hand.clear();
             landing.clear();
             // What is still in the air, from the flights that are.
