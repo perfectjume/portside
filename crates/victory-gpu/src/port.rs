@@ -267,6 +267,13 @@ fn touches(at: usize, len: usize) -> bool {
     hi != 0 && (at as u64) < hi && (at as u64).saturating_add(len as u64) > BOUNDS[0].load(Ordering::Relaxed)
 }
 
+/// The offset of `[at, at + len)` from the lowest region's start if it lies
+/// wholly inside the regions' bounds (with one region: inside it).
+pub(crate) fn inside(at: usize, len: usize) -> Option<usize> {
+    let (lo, hi) = (BOUNDS[0].load(Ordering::Relaxed), BOUNDS[1].load(Ordering::Relaxed));
+    (hi != 0 && (at as u64) >= lo && (at as u64).saturating_add(len as u64) <= hi).then(|| (at as u64 - lo) as usize)
+}
+
 /// A fill of upload memory read `len` bytes at `src` on the CPU.
 pub(crate) fn filled(src: usize, len: usize) {
     if touches(src, len) {

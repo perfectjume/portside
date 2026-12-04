@@ -5181,6 +5181,55 @@ fn late_writes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_WAIT_WRITES").is_none_or(|v| v != "0"))
 }
 
+/// Whether a submission whose refreshes change a host copy with one side waits until the
+/// flights in the air have landed (`VICTORY_ONE_SIDE_WAIT=1`; off by default; with the write
+/// watch asked once per submission, `VICTORY_ASK_ONCE`, the default). (Brought over from the
+/// glitch-hunt branch, a5f68ed, 30 Nov.)
+///
+/// A copy with one side is the memory the card reads: a window in card memory the CPU maps
+/// (`VICTORY_WINDOWS_BAR_MB`), a title buffer under `VICTORY_CARD_BUFFERS_MIN_KB`, the views'
+/// own copies. Its refresh is a CPU write when the submission is prepared (`Shadow::update`),
+/// with no order against the flights ahead of it, which may still read the bytes it replaces; a
+/// copy with two sides sends what changed up on the queue, behind them. With the line sync off
+/// (`VICTORY_LINE_CARD_SYNC`) the next frame is prepared while the card still draws the one
+/// before. Costs a wait for the card in front of every submission that changes such a copy
+/// while flights are in the air.
+fn one_side_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_ONE_SIDE_WAIT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("refreshes that change a host copy with one side wait for the flights in the air (VICTORY_ONE_SIDE_WAIT=1)");
+        }
+        on
+    })
+}
+
+/// Whether refreshing `spans` (per copy, the span of a submission's refreshes, title addresses)
+/// changes a copy with one side ([`one_side_wait`]).
+fn one_side_changed(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> bool {
+    spans
+        .iter()
+        .any(|(shadow, from, to)| !shadow.in_place() && !shadow.carded() && !shadow.nothing_new(*from, *to - *from))
+}
+
+/// [`one_side_wait`]'s waits since the start, and their microseconds.
+static ONE_SIDE_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts a wait of [`one_side_wait`] that took `took`, said at powers of two and every 1024th.
+fn one_side_waited(took: std::time::Duration) {
+    let us = took.as_micros() as u64;
+    let n = ONE_SIDE_WAITS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let all = ONE_SIDE_WAITS[1].fetch_add(us, Ordering::Relaxed) + us;
+    if n.is_power_of_two() || n.is_multiple_of(1024) {
+        tracing::info!(
+            waits = n,
+            ms = all / 1000,
+            "submissions waited for flights before a refresh changed a host copy with one side (VICTORY_ONE_SIDE_WAIT=1)"
+        );
+    }
+}
+
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
@@ -6814,6 +6863,8 @@ mod menu;
 mod panel;
 mod place;
 mod send;
+mod stale_fills;
+mod war_check;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -10153,6 +10204,9 @@ impl Host {
         // them so, the waking overlapping the asking below.
         let _hot = crate::shadow::hot();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        if war_check::on() {
+            war_check::submission(this_submission);
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -10184,6 +10238,16 @@ impl Host {
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
             split.part(0);
+            // `VICTORY_ONE_SIDE_WAIT=1`: behind flights, a refresh that changes a host copy
+            // with one side waits until they have landed: the card reads that copy where the
+            // refresh writes it ([`one_side_wait`]).
+            if behind && one_side_wait() && one_side_changed(&batch.spans) {
+                let settling = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_STALE);
+                crate::watch::ask_once(&batch.ranges);
+                settled += settling.elapsed();
+                one_side_waited(settling.elapsed());
+            }
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
@@ -10240,6 +10304,9 @@ impl Host {
         }
         stage.next("submit: the last refreshes");
         batch.flush_with_fills();
+        if stale_fills::on() {
+            stale_fills::prepared(this_submission);
+        }
         note_refreshed_clean(&batch.spans, wm_before_flush);
         crate::watch::ask_once_end();
         split.part(2);
@@ -14422,6 +14489,9 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     crate::port::copied(dst, src, len);
+                    if stale_fills::on() {
+                        stale_fills::note(stale_fills::Kind::Copy, src, len);
+                    }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -14438,6 +14508,9 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
+                    if stale_fills::on() {
+                        stale_fills::note(stale_fills::Kind::Fill, src, len);
+                    }
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -15339,6 +15412,9 @@ impl Batch {
         if shadow.in_place() || len == 0 {
             return;
         }
+        if war_check::on() {
+            war_check::read(shadow, address, len);
+        }
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.last_ahead.0 == key && key != 0 && self.last_ahead.1 <= address && end <= self.last_ahead.2 {
@@ -15492,6 +15568,9 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
+        if war_check::on() {
+            war_check::wrote(shadow, from, to, copied as usize);
+        }
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, copied, us, 0);
