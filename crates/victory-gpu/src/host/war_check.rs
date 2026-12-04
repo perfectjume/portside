@@ -35,6 +35,11 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether the reads are noted: for the check, or for `VICTORY_ONE_SIDE_WAIT=2` ([`reader_in_air`]).
+pub(crate) fn tracking() -> bool {
+    on() || super::one_side_level() == 2
+}
+
 /// The submission being prepared (the submission lock orders them).
 static CURRENT: AtomicU64 = AtomicU64::new(0);
 
@@ -54,6 +59,9 @@ fn one_sided(shadow: &Shadow) -> bool {
 
 pub(super) fn submission(n: u64) {
     CURRENT.store(n, Relaxed);
+    if !on() {
+        return;
+    }
     static LOGGER: OnceLock<()> = OnceLock::new();
     LOGGER.get_or_init(|| {
         let _ = std::thread::Builder::new().name("war-check".into()).spawn(|| loop {
@@ -82,6 +90,30 @@ pub(super) fn read(shadow: &Shadow, address: usize, len: usize) {
     }
     entry.2.push((address, address + len, sub));
     STATS[4].fetch_add(1, Relaxed);
+}
+
+/// The latest submission before the one being prepared, not finished by the card, that asked for
+/// a range of `shadow` overlapping `[from, to)`.
+pub(super) fn reader_in_air(shadow: &Shadow, from: usize, to: usize) -> Option<u64> {
+    let sub = CURRENT.load(Relaxed);
+    let (_, finished) = super::submissions();
+    let key = std::ptr::from_ref(shadow) as usize;
+    let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = reads.as_mut()?.get_mut(&key)?;
+    entry.2.retain(|&(_, _, s)| s > finished);
+    entry.2.iter().filter(|&&(a, b, s)| s < sub && a < to && from < b).map(|&(_, _, s)| s).max()
+}
+
+/// Ranges noted for submissions the card has finished are let go (when only tracking, at most
+/// every 256 submissions).
+pub(super) fn prune() {
+    let (_, finished) = super::submissions();
+    if let Some(reads) = READS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        reads.retain(|_, (_, _, v)| {
+            v.retain(|&(_, _, s)| s > finished);
+            !v.is_empty()
+        });
+    }
 }
 
 /// A refresh of the submission being prepared copied `copied` bytes into `[from, to)` of `shadow`.
@@ -119,13 +151,7 @@ pub(super) fn wrote(shadow: &Shadow, from: usize, to: usize, copied: usize) {
 }
 
 fn log() {
-    let (_, finished) = super::submissions();
-    if let Some(reads) = READS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        reads.retain(|_, (_, _, v)| {
-            v.retain(|&(_, _, s)| s > finished);
-            !v.is_empty()
-        });
-    }
+    prune();
     let s: Vec<u64> = STATS.iter().map(|s| s.swap(0, Relaxed)).collect();
     let mut top: Vec<((usize, usize), u64)> =
         WHERE.lock().unwrap_or_else(|e| e.into_inner()).take().map(|w| w.into_iter().collect()).unwrap_or_default();

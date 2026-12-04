@@ -5194,15 +5194,42 @@ fn late_writes() -> bool {
 /// (`VICTORY_LINE_CARD_SYNC`) the next frame is prepared while the card still draws the one
 /// before. Costs a wait for the card in front of every submission that changes such a copy
 /// while flights are in the air.
-fn one_side_wait() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_ONE_SIDE_WAIT").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("refreshes that change a host copy with one side wait for the flights in the air (VICTORY_ONE_SIDE_WAIT=1)");
+///
+/// `2`: only for the submissions in the air that asked for a range the refresh changes, and only
+/// until the card has run them (`war_check` notes what each submission's refreshes ask for).
+pub(super) fn one_side_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = match std::env::var("VICTORY_ONE_SIDE_WAIT").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if level > 0 {
+            tracing::info!(level, "refreshes that change a host copy with one side wait for the flights in the air (VICTORY_ONE_SIDE_WAIT)");
         }
-        on
+        level
     })
+}
+
+/// [`one_side_level`] 2: the latest submission in the air that reads what `spans` change in a
+/// copy with one side (0: none).
+fn one_side_readers(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> u64 {
+    spans
+        .iter()
+        .filter(|(shadow, from, to)| !shadow.in_place() && !shadow.carded() && !shadow.nothing_new(*from, *to - *from))
+        .filter_map(|(shadow, from, to)| war_check::reader_in_air(shadow, *from, *to))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Waits (at most 200 ms) until the card has finished submission `number`.
+fn wait_finished(number: u64) {
+    let began = std::time::Instant::now();
+    let _waiting = crate::timeline::span("a refresh waits for a flight that reads its copy");
+    while FINISHED.load(Ordering::Acquire) < number && began.elapsed() < std::time::Duration::from_millis(200) {
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
 }
 
 /// Whether refreshing `spans` (per copy, the span of a submission's refreshes, title addresses)
@@ -5225,7 +5252,7 @@ fn one_side_waited(took: std::time::Duration) {
         tracing::info!(
             waits = n,
             ms = all / 1000,
-            "submissions waited for flights before a refresh changed a host copy with one side (VICTORY_ONE_SIDE_WAIT=1)"
+            "submissions waited for flights before a refresh changed a host copy with one side (VICTORY_ONE_SIDE_WAIT)"
         );
     }
 }
@@ -10204,8 +10231,11 @@ impl Host {
         // them so, the waking overlapping the asking below.
         let _hot = crate::shadow::hot();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-        if war_check::on() {
+        if war_check::tracking() {
             war_check::submission(this_submission);
+            if !war_check::on() && this_submission.is_multiple_of(256) {
+                war_check::prune();
+            }
         }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -10241,12 +10271,24 @@ impl Host {
             // `VICTORY_ONE_SIDE_WAIT=1`: behind flights, a refresh that changes a host copy
             // with one side waits until they have landed: the card reads that copy where the
             // refresh writes it ([`one_side_wait`]).
-            if behind && one_side_wait() && one_side_changed(&batch.spans) {
-                let settling = std::time::Instant::now();
-                self.settle(&mut submitted, WHY_STALE);
-                crate::watch::ask_once(&batch.ranges);
-                settled += settling.elapsed();
-                one_side_waited(settling.elapsed());
+            match if behind { one_side_level() } else { 0 } {
+                1 if one_side_changed(&batch.spans) => {
+                    let settling = std::time::Instant::now();
+                    self.settle(&mut submitted, WHY_STALE);
+                    crate::watch::ask_once(&batch.ranges);
+                    settled += settling.elapsed();
+                    one_side_waited(settling.elapsed());
+                }
+                2 => {
+                    let reader = one_side_readers(&batch.spans);
+                    if reader > FINISHED.load(Ordering::Acquire) {
+                        let waiting = std::time::Instant::now();
+                        wait_finished(reader);
+                        settled += waiting.elapsed();
+                        one_side_waited(waiting.elapsed());
+                    }
+                }
+                _ => {}
             }
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -15412,7 +15454,7 @@ impl Batch {
         if shadow.in_place() || len == 0 {
             return;
         }
-        if war_check::on() {
+        if war_check::tracking() {
             war_check::read(shadow, address, len);
         }
         let end = address + len;
