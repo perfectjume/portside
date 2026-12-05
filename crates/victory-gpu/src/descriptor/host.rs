@@ -186,12 +186,30 @@ impl Made {
 /// gone for a frame was one). Counted in every build; the frame line shows it.
 pub(crate) static TABLES_NOT_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The fewest free slots a dynamic pool had left after a take since
+/// [`take_room_low_percent`] last looked (0 after a table not made), and the
+/// slots of the biggest pool.
+static ROOM_LOW: AtomicU64 = AtomicU64::new(u64::MAX);
+static ROOM_POOL: AtomicU64 = AtomicU64::new(0);
+
+/// The fewest free dynamic slots since the last call, in percent of the
+/// pool (100: nothing taken meanwhile, or no pool).
+pub(crate) fn take_room_low_percent() -> u64 {
+    let low = ROOM_LOW.swap(u64::MAX, Ordering::Relaxed);
+    let pool = ROOM_POOL.load(Ordering::Relaxed);
+    if pool == 0 || low == u64::MAX {
+        return 100;
+    }
+    low.min(pool) * 100 / pool
+}
+
 /// Counts a table not made and, at most every 200 ms, says so with the time,
 /// so a frame that lost a draw can be matched with recorded frames.
 fn note_table_not_made(n: u32, free: u32) {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LOGGED_MS: AtomicU64 = AtomicU64::new(0);
     static LOGGED_COUNT: AtomicU64 = AtomicU64::new(0);
+    ROOM_LOW.store(0, Ordering::Relaxed);
     let all = TABLES_NOT_MADE[0].fetch_add(1, Ordering::Relaxed) + 1;
     TABLES_NOT_MADE[1].fetch_add(u64::from(n), Ordering::Relaxed);
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
@@ -467,6 +485,7 @@ impl DynamicPool {
     }
 
     fn with_split(dynamic: u32, split: u32) -> Self {
+        ROOM_POOL.fetch_max(u64::from(dynamic), Ordering::Relaxed);
         DynamicPool {
             dynamic,
             split: split.min(dynamic),
@@ -569,7 +588,8 @@ impl DynamicPool {
                 continue;
             };
             set_bits(taken, first, n);
-            self.free.fetch_sub(req, Ordering::Relaxed);
+            let left = self.free.fetch_sub(req, Ordering::Relaxed).saturating_sub(req);
+            ROOM_LOW.fetch_min(u64::from(left), Ordering::Relaxed);
             let after = if first + n >= hi { lo } else { first + n } as u32;
             if in_big {
                 self.free_big.fetch_sub(req, Ordering::Relaxed);

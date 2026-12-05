@@ -2197,11 +2197,47 @@ pub(super) fn present(
     } else if present_gpu_sync() {
         // The frame's own present: nothing of the next frame is made while the card runs this one.
         wait_card_behind(asked, 0);
+    } else if let Some(percent) = room_wait() {
+        let low = crate::descriptor::host::take_room_low_percent();
+        if low < percent {
+            let began = Instant::now();
+            wait_card_behind(asked, room_wait_lag());
+            ROOM_WAITS[0].fetch_add(1, Relaxed);
+            ROOM_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        }
     }
     if lag_hist() {
         note_card_lag(asked);
     }
 }
+
+/// `VICTORY_ROOM_WAIT=<percent>` (test switch; unset or 0: off): a present of the title waits
+/// (as `VICTORY_PRESENT_GPU_LAG` = [`room_wait_lag`]) when the dynamic descriptor pool had fewer
+/// than that percent of its slots free at some time since the present before, or a table was
+/// not made. Without the line sync the title records up to ~2 frames ahead of the card, and
+/// those lists hold their tables' slots until they have run: by the big tree beside the deck the
+/// pool ran out and the tree's leaves were left out of a frame (sync off ~14 times in 73,000
+/// frames, on once in 65,000: jlong, 5 Dec). Waiting only then keeps the frame rate elsewhere.
+fn room_wait() -> Option<u64> {
+    static P: OnceLock<Option<u64>> = OnceLock::new();
+    *P.get_or_init(|| {
+        let p = number("VICTORY_ROOM_WAIT").map(|n| (n as u64).min(90)).filter(|&p| p > 0);
+        if let Some(p) = p {
+            tracing::info!(percent = p, lag = room_wait_lag(), "a present waits for the card when the dynamic descriptor slots run low (VICTORY_ROOM_WAIT)");
+        }
+        p
+    })
+}
+
+/// `VICTORY_ROOM_WAIT_LAG=<k>` (default 1): how many presents the card may still have to run
+/// when a [`room_wait`] present returns.
+fn room_wait_lag() -> u64 {
+    static K: OnceLock<u64> = OnceLock::new();
+    *K.get_or_init(|| number("VICTORY_ROOM_WAIT_LAG").map_or(1, |n| n as u64))
+}
+
+/// Presents that waited for room ([`room_wait`]), and the microseconds they waited.
+static ROOM_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// `VICTORY_LAG_HIST=1` (diagnostics; off by default): when the title's present returns, how many
 /// of its presents the card has not finished yet (the title then writes the next frame's memory
@@ -2419,6 +2455,15 @@ pub(super) fn line(frames: f64) {
             h[6],
             h[7],
             LAG_MOST.swap(0, Relaxed)
+        );
+    }
+    if room_wait().is_some() {
+        let waits = ROOM_WAITS[0].swap(0, Relaxed) as f64;
+        let us = ROOM_WAITS[1].swap(0, Relaxed) as f64;
+        tracing::info!(
+            "presents that waited for descriptor room (VICTORY_ROOM_WAIT): {:.2} a frame, {:.2} ms a frame",
+            waits / frames,
+            us / 1000.0 / frames
         );
     }
     if s[AHEAD_ROUNDS] > 0.0 {
