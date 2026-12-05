@@ -2,6 +2,9 @@
 
 Created by **Renjume** ([perfectjume](https://github.com/perfectjume) on GitHub).
 
+**Discord: [discord.gg/j2Cek3rBju](https://discord.gg/j2Cek3rBju)**: help, news
+and the launcher.
+
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer to get there.
@@ -42,19 +45,33 @@ Created by **Renjume** ([perfectjume](https://github.com/perfectjume) on GitHub)
 
 ## Quick start: how to run it
 
-**The easy way: one file, nothing to build**
+**The easy way: the launcher, one file, nothing to install or build**
 
-1. Download `portside-runtime.exe` from the
-   [latest release](https://github.com/perfectjume/portside).
-2. Put it into the folder of **your own dump** of the title's Xbox Series
-   build v1.0.2.1, next to `game_scarlett_master.exe`.
-3. Double-click it. Windows may say the publisher is unknown (the file is not
-   signed): "More info", then "Run anyway".
+1. Get the launcher, `Portside.exe`, from the
+   [Portside Discord](https://discord.gg/j2Cek3rBju). It carries
+   `portside-runtime.exe` inside it.
+2. Put it in a folder of its own and double-click it. Windows may say the
+   publisher is unknown (the file is not signed): "More info", then "Run
+   anyway".
+3. Under **Game files**, point it at **your own dump** of the title's Xbox
+   Series build v1.0.2.1 (the folder with `game_scarlett_master.exe`): **Use
+   Existing Folder**, or **Local Archive** for a .zip or .7z of it.
+4. Pick DLSS, frame generation and the rest under **Launch settings**, then
+   press **Play**.
 
-- The first start asks once whether to download NVIDIA's DLSS and frame
-  generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
-  and are not part of this program; say no and the game still runs, with its
-  own upscaling and no frame generation.
+The launcher writes the `portside-runtime.exe` it carries to
+`%LOCALAPPDATA%\portside\runtime\` and starts that. A `portside-runtime.exe`
+you built yourself, found next to the launcher, is used instead.
+
+`portside-runtime.exe` also runs on its own: put it into the folder of your
+dump, next to `game_scarlett_master.exe`, and double-click it (build it as
+under *Building it yourself instead*).
+
+- NVIDIA's DLSS and frame generation files (about 70 MB) come from NVIDIA's
+  own GitHub. They are NVIDIA's and are not part of this program. Pick a DLSS
+  mode in the launcher (or in the F1 menu) and the next start downloads them
+  once; started on its own from a console, the first start asks. Without them
+  the game still runs, with its own upscaling and no frame generation.
 - Settings, saves, caches, logs and NVIDIA's and AMD's files are kept under
   `%LOCALAPPDATA%\portside`. The one exception is on Windows 10. Its own Direct3D 12
   stops at shader model 6.5, and the game's translated shaders need 6.6. Without
@@ -283,9 +300,12 @@ foxhound's own measurements, on an RTX 4070 SUPER, are in its README.
 
 What is known to be wrong:
 
-- **No ray tracing.** The title's own is off (`PORTSIDE_BVH_BUILDER=1`, or the
-  menu's RAY TRACING, turns it on: slow and with a broken picture on this
-  base). An estimate stands in for indirect light and reflections.
+- **Ray tracing is slow.** The title's own is off by default, and an estimate
+  stands in for indirect light and reflections. The launcher's "Ray tracing
+  (slow, experimental)", the F1 menu's RAY TRACING or `PORTSIDE_BVH_BUILDER=1`
+  turns it on: lit right since 3 Dec 2026, but about 11 frames a second at
+  1440p on an RTX 4080, because the console's ray tests run as ordinary
+  shader code.
 - **Frame generation needs room in the card's memory.** The layer fills the
   card with textures up to its budget; with frame generation on from the start
   the launcher holds a fifth of the budget back (a little less while it is only
