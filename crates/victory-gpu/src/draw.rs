@@ -41,10 +41,22 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    /// The shader reads the table's constant buffers at the view-heap index
+    /// the host gives (`USER_TABLE_CBV`): the slot of the first and how many
+    /// from it up to the last. Unless it also reads one at an offset it
+    /// computes (`cbv_computed`), the host may make them apart, the table's
+    /// other views staying in the title's own slots.
+    cbv_apart: Option<(u32, u32)>,
+    cbv_computed: bool,
 }
 
 impl TablePlan {
-    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView]) -> Self {
+    pub(crate) fn new(
+        used: &[UsedResource],
+        indexed: &[RootIndexedView],
+        user_data: &[victory_shader::emit::UserData],
+        cbv_computed: &[u8],
+    ) -> Self {
         let mut slots: Vec<_> = used
             .iter()
             .filter(|u| u.root == RootType::Table)
@@ -62,6 +74,8 @@ impl TablePlan {
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                cbv_apart: None,
+                cbv_computed: cbv_computed.contains(&slot),
             })
             .collect();
         let mut direct = Vec::new();
@@ -78,6 +92,14 @@ impl TablePlan {
                 .by_descriptor
                 .push((u.table_offset_dwords / 8, group.entries.len()));
             group.entries.push(u);
+        }
+        for u in user_data {
+            if u.root != RootType::Other(victory_shader::emit::USER_TABLE_CBV) {
+                continue;
+            }
+            if let Ok(i) = slots.binary_search(&u.slot) {
+                groups[i].cbv_apart = Some((u.dword & 0xFFFF, u.dword >> 16));
+            }
         }
         for group in &mut groups {
             group.by_descriptor.sort_unstable();
@@ -1117,6 +1139,10 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// The tables whose constant buffers the last [`Self::tables`] made
+    /// apart (`USER_TABLE_CBV`): root parameter, view-heap index of the
+    /// first.
+    cbv_apart: Vec<(u8, u32)>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -3900,6 +3926,7 @@ impl State {
             let t = stage.translated();
             note_unknown_writes_for_stage(list, stage, t, writes_uav, quarantined);
             let made = if t.tables.groups.is_empty() {
+                self.cbv_apart.clear();
                 Few::default()
             } else {
                 self.tables(list, &t.tables, compute, t.stores, tested_depth, &mut depth_read)
@@ -3977,6 +4004,9 @@ impl State {
                             }
                             victory_shader::emit::USER_ROOT_UAV => {
                                 resolved_heap_views.index(u.slot, true).unwrap_or(0)
+                            }
+                            victory_shader::emit::USER_TABLE_CBV => {
+                                self.table_cbv_word(compute, &made, u.slot, u.dword)
                             }
                             victory_shader::emit::USER_VIEW_BIAS => resolved_heap_views
                                 .bias(u.slot)
@@ -4258,6 +4288,7 @@ impl State {
             let t = stage.translated();
             note_unknown_writes_for_stage(list, stage, t, writes_uav, quarantined);
             let made = if t.tables.groups.is_empty() {
+                self.cbv_apart.clear();
                 Few::default()
             } else {
                 self.tables(list, &t.tables, compute, t.stores, tested_depth, &mut depth_read)
@@ -4299,6 +4330,9 @@ impl State {
                             }
                             victory_shader::emit::USER_ROOT_UAV => {
                                 resolved_heap_views.index(u.slot, true).unwrap_or(0)
+                            }
+                            victory_shader::emit::USER_TABLE_CBV => {
+                                self.table_cbv_word(compute, &made, u.slot, u.dword)
                             }
                             victory_shader::emit::USER_VIEW_BIAS => resolved_heap_views
                                 .bias(u.slot)
@@ -7031,6 +7065,7 @@ impl State {
         tested_depth: usize,
         depth_read: &mut bool,
     ) -> Few<(u8, u32), 16> {
+        self.cbv_apart.clear();
         if plan.groups.is_empty() {
             return Few::default();
         }
@@ -7194,6 +7229,28 @@ impl State {
                 continue;
             };
             if heap.samplers() || (table - heap.start) % 32 != 0 {
+                continue;
+            }
+            // Its constant buffers apart, its other views read in the
+            // title's own slots as a table without constant buffers is.
+            if let Some((k0, span)) = group.cbv_apart
+                && cbv_apart_on()
+                && !group.cbv_computed
+                && group.indexed.is_empty()
+                && (1..=64).contains(&span)
+                && !group.needs_snapshot(heap, host.count(), table)
+            {
+                let ctx = DirectReadCtx { compute, stores, tested_depth };
+                for u in group.entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                    self.table_entry_recorded(list, u, ctx, depth_read, None);
+                }
+                let mut scratch = (last_scratch_raw, last_scratch_base);
+                match self.cbvs_apart(list, heap, host, table, k0, span, &mut scratch) {
+                    Some(first) => self.cbv_apart.push((slot, first)),
+                    // No room: `bind` drops the draw.
+                    None => made.push((slot, u32::MAX)),
+                }
+                (last_scratch_raw, last_scratch_base) = scratch;
                 continue;
             }
             let mut selected: Vec<u32> = if group.indexed.is_empty() {
@@ -7490,6 +7547,96 @@ impl State {
             made.push((slot, first * 32));
         }
         made
+    }
+
+    /// The constant buffers of the table at `table`: its `span` slots from
+    /// slot `k0` on, made afresh in dynamic slots (the constants copied when
+    /// the list is submitted, as a table made afresh whole has them), once a
+    /// list for the same records. The index of the first; `None` without
+    /// room.
+    #[allow(clippy::too_many_arguments)]
+    fn cbvs_apart(
+        &mut self,
+        list: &HostList,
+        heap: &'static crate::descriptor::Heap,
+        host: &'static crate::descriptor::host::HostHeap,
+        table: u64,
+        k0: u32,
+        span: u32,
+        scratch: &mut (usize, u64),
+    ) -> Option<u32> {
+        let mut records = [[0u32; 3]; 64];
+        let records = &mut records[..span as usize];
+        let mut h = RecordHash::default();
+        for (i, words) in records.iter_mut().enumerate() {
+            let at = table + u64::from(k0 + i as u32) * 32;
+            // SAFETY: a descriptor slot in title memory (the title's table
+            // holds its constant buffers there).
+            *words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+            h.add(*words);
+        }
+        // (Apart from whole tables of the same records: the high bit.)
+        let key = (table + u64::from(k0) * 32, 0x8000_0000 | span, h.0);
+        if let Some(known) = self.fresh_tables.get(&key) {
+            return Some(known.first);
+        }
+        let first = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, span)?;
+        self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+        if table_stats() {
+            let cbvs = records
+                .iter()
+                .filter(|&&w| matches!(crate::descriptor::view_from_words(w), Some(View::Constant(..))))
+                .count() as u64;
+            TABLE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            TABLE_STATS[1].fetch_add(u64::from(span), Ordering::Relaxed);
+            TABLE_STATS[2].fetch_add(cbvs, Ordering::Relaxed);
+            if cbvs > 0 {
+                TABLE_STATS[3].fetch_add(1, Ordering::Relaxed);
+                TABLE_STATS[4].fetch_add(u64::from(span), Ordering::Relaxed);
+                TABLE_STATS[5].fetch_add(u64::from(span), Ordering::Relaxed);
+            }
+        }
+        let mut retired = Vec::new();
+        let mut cbv_batch = CbvBatch::new(scratch.0, scratch.1);
+        for (i, &words) in records.iter().enumerate() {
+            let index = first + i as u32;
+            match crate::descriptor::view_from_words(words) {
+                Some(View::Constant(address, size)) => {
+                    let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                        host.make_null_into(index, &mut retired);
+                        continue;
+                    };
+                    let slot = (std::ptr::from_ref(heap) as usize, index);
+                    list.defer_constants(to, address as *const u8, size as usize, slot);
+                    cbv_batch.push(host, index, buffer, gpu, size, &mut retired);
+                }
+                // (Between two constant buffers; what the whole table
+                // would have there.)
+                Some(view) => host.make_at_into(index, &view, &mut retired),
+                None => host.make_null_into(index, &mut retired),
+            }
+        }
+        cbv_batch.flush(host, &mut retired);
+        *scratch = cbv_batch.scratch_base();
+        if !retired.is_empty() {
+            crate::host::retire_resources(retired);
+        }
+        Some(first)
+    }
+
+    /// The word of `USER_TABLE_CBV` for the table of root parameter `slot`
+    /// (`dword`: the slot of its first constant buffer in bits 0-15): the
+    /// index of that buffer, made apart ([`Self::cbvs_apart`]) or where the
+    /// table's base says.
+    fn table_cbv_word(&self, compute: bool, made: &[(u8, u32)], slot: u8, dword: u32) -> u32 {
+        if let Some(&(_, first)) = self.cbv_apart.iter().find(|c| c.0 == slot) {
+            return first;
+        }
+        let base = match made.iter().find(|m| m.0 == slot) {
+            Some(&(_, base)) => base,
+            None => self.user_value(compute, slot, RootType::Table, 0),
+        };
+        (base >> 5).wrapping_add(dword & 0xFFFF)
     }
 
     /// The first draws, at debug level: what they bind and read
@@ -8836,6 +8983,17 @@ fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
 
+/// Whether a table's constant buffers are made apart in dynamic slots, its
+/// other views read in the title's own slots, for a shader that reads them
+/// at the index the host gives (`USER_TABLE_CBV`); `VICTORY_CBV_APART=0`:
+/// such tables made afresh whole, as before 5 Dec. (A frame made about 410
+/// thousand slots afresh for whole tables, 80 thousand of them constant
+/// buffers; the dynamic slots, 262 thousand, ran out after camera cuts and
+/// draws whose table found none were dropped: the trees' missing leaves.)
+fn cbv_apart_on() -> bool {
+    crate::toggled!("VICTORY_CBV_APART")
+}
+
 /// A hash of records' words: 64 bits, two multiplications a record. (The
 /// standard library's took 3 % of the recording threads' time.)
 #[derive(Default)]
@@ -9741,9 +9899,50 @@ mod tests {
     #[test]
     fn empty_table_plan_fast_paths_with_zero_groups() {
         use super::TablePlan;
-        let empty = TablePlan::new(&[], &[]);
+        let empty = TablePlan::new(&[], &[], &[], &[]);
         assert!(empty.groups.is_empty());
         assert!(empty.direct.is_empty());
+    }
+
+    #[test]
+    fn a_table_with_a_constant_buffer_word_is_made_apart_unless_read_at_a_computed_offset() {
+        use super::{ResourceType, RootType, TablePlan, UsedResource};
+        use victory_shader::emit::{USER_TABLE_CBV, UserData};
+        let entry = |kind, table_offset_dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 2,
+            slot: 1,
+        };
+        let used = [entry(ResourceType::Srv, 0), entry(ResourceType::Cbv, 16), entry(ResourceType::Cbv, 32)];
+        // The first constant buffer at slot 2 of the table, three slots up to the last.
+        let word = UserData { index: 4, slot: 1, root: RootType::Other(USER_TABLE_CBV), dword: 2 | 3 << 16 };
+        let plan = TablePlan::new(&used, &[], &[word], &[]);
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(plan.groups[0].cbv_apart, Some((2, 3)));
+        assert!(!plan.groups[0].cbv_computed);
+        assert!(plan.groups[0].has_cbv);
+        let computed = TablePlan::new(&used, &[], &[word], &[1]);
+        assert!(computed.groups[0].cbv_computed);
+        let without = TablePlan::new(&used, &[], &[], &[]);
+        assert_eq!(without.groups[0].cbv_apart, None);
+    }
+
+    #[test]
+    fn the_constant_buffer_word_is_the_apart_index_or_where_the_tables_base_says() {
+        use super::State;
+        let mut state = State::default();
+        // A table made afresh whole at slot 64: its first constant buffer, at
+        // slot 2 of it, is at 66 (what the shader's base plus offset gave).
+        assert_eq!(state.table_cbv_word(false, &[(1, 64 * 32)], 1, 2 | 3 << 16), 66);
+        // Made apart: the first's own index, whatever the table's base.
+        state.cbv_apart.push((1, 500));
+        assert_eq!(state.table_cbv_word(false, &[(1, 64 * 32)], 1, 2 | 3 << 16), 500);
+        assert_eq!(state.table_cbv_word(false, &[(3, 64 * 32)], 3, 5 | 1 << 16), 69);
     }
 
     #[test]

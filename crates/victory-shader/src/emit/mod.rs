@@ -128,8 +128,8 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
     SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE,
     USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_ROOT_SRV, USER_ROOT_UAV,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views,
-    set_raw_views, set_view_heap_limit, view_heap_limit,
+    USER_TABLE_CBV, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
+    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -692,6 +692,10 @@ pub struct HostShader {
     /// Whether the shader accesses bindless descriptors via `RootType::ResourceHeap`
     /// (so the host knows to keep raw twins ready even when `SLOT_STRIDES` is omitted).
     pub uses_resource_heap: bool,
+    /// Root parameters of tables of which the code reads a constant buffer
+    /// at an offset it computes, or that got no `USER_TABLE_CBV` word: the
+    /// host makes them afresh whole (`shader.rs` `USER_TABLE_CBV`).
+    pub table_cbv_computed: Vec<u8>,
 }
 
 impl HostShader {
@@ -1685,6 +1689,7 @@ impl PreparedProgram {
             root_uavs: l.root_uavs,
             root_indexed_views: self.root_indexed_views,
             uses_resource_heap: l.uses_resource_heap,
+            table_cbv_computed: l.table_cbv_computed,
         };
         Emitted::Done(shader, wave_size)
     }
@@ -2773,6 +2778,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             uses_resource_heap: false,
+            table_cbv_computed: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2786,6 +2792,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 uses_resource_heap: false,
+                table_cbv_computed: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3970,6 +3977,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             uses_resource_heap: l.uses_resource_heap,
+            table_cbv_computed: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -4112,6 +4120,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             uses_resource_heap: l.uses_resource_heap,
+            table_cbv_computed: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let cases: [(u32, u32, u32, u32); 12] = [
@@ -4268,6 +4277,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 uses_resource_heap: l.uses_resource_heap,
+                table_cbv_computed: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -4454,6 +4464,7 @@ mod tests {
                         root_uavs: l.root_uavs,
                         root_indexed_views: Vec::new(),
                         uses_resource_heap: l.uses_resource_heap,
+                        table_cbv_computed: Vec::new(),
                     };
                     let mut constants = vec![0u32; cs.user_data_dwords().max(1) as usize];
                     for u in &cs.user_data {
@@ -4854,6 +4865,7 @@ mod tests {
                     root_uavs: heap_cs.root_uavs,
                     root_indexed_views: Vec::new(),
                     uses_resource_heap: heap_cs.uses_resource_heap,
+                    table_cbv_computed: Vec::new(),
                 };
                 let srv_data = [0x1234_0000u32];
                 let mut constants = vec![0u32; cs.user_data_dwords().max(1) as usize];
@@ -5583,6 +5595,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             uses_resource_heap: false,
+            table_cbv_computed: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

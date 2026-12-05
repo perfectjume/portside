@@ -297,6 +297,7 @@ fn texture_store() -> HostShader {
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
         uses_resource_heap: false,
+        table_cbv_computed: Vec::new(),
     };
     validate(&shader);
     shader
@@ -450,6 +451,7 @@ fn pass_through_vertex() -> HostShader {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         uses_resource_heap: false,
+        table_cbv_computed: Vec::new(),
     }
 }
 

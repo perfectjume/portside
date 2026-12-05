@@ -416,6 +416,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             uses_resource_heap: false,
+            table_cbv_computed: Vec::new(),
         };
         (
             host(crate::native::HwStage::Vs, vs),

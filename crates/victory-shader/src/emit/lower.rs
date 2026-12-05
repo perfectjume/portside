@@ -62,6 +62,9 @@ pub(crate) struct Lowered {
     /// Whether the shader picks descriptors dynamically from the title's
     /// resource heap (`RootType::ResourceHeap`).
     pub uses_resource_heap: bool,
+    /// Root parameters of tables of which the code reads a constant buffer
+    /// at an offset it computes ([`Lower::note_table_cbv_computed`]).
+    pub table_cbv_computed: Vec<u8>,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -119,6 +122,7 @@ impl Prepared {
     pub(super) fn finish(self) -> Lowered {
         let wave_size = self.s.wave_size;
         let uses_resource_heap = self.s.uses_resource_heap;
+        let table_cbv_computed = self.s.table_cbv_computed.clone();
         #[cfg(test)]
         let nonuniform_handles = self.s.nonuniform_handles;
         #[cfg(test)]
@@ -128,6 +132,7 @@ impl Prepared {
         Lowered {
             wave_size,
             uses_resource_heap,
+            table_cbv_computed,
             cmp_samplers: self.cmp_samplers,
             root_cbvs: self.root_cbvs,
             root_srvs: self.root_srvs,
@@ -14681,11 +14686,14 @@ impl<'a> Lower<'a> {
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
-                let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
+                let index = match self.table_cbv(*load, *first, sampler, props, per_lane) {
+                    Some(index) => index,
+                    None => self.heap_index(*load, *first, sampler)?,
+                };
+                let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 let h = self
                     .s
                     .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
@@ -14741,6 +14749,7 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let _ = site;
+                self.table_cbv_computed(src, sampler, props);
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
@@ -14758,6 +14767,7 @@ impl<'a> Lower<'a> {
                     Val::Bit(x) => x,
                     _ => return Err("SCC without a value"),
                 };
+                self.table_cbv_computed(src, sampler, props);
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
@@ -14768,10 +14778,122 @@ impl<'a> Lower<'a> {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
+                self.table_cbv_computed(src, sampler, props);
                 let index = self.lane_heap_index(src, sampler)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
             }
+        }
+    }
+
+    /// For a constant buffer (`props` kind 13) read from a descriptor table
+    /// at an offset known here, a used-resource entry's: its view-heap index
+    /// as the host's word for the table gives it
+    /// ([`super::shader::USER_TABLE_CBV`]: the index of the table's first
+    /// constant buffer, made apart from the table's other views) plus the
+    /// buffer's place after that one. `None` for everything else (the index
+    /// by the table's base); a table's constant buffer then read at an
+    /// offset the code computes is noted ([`Self::table_cbv_computed`]), and
+    /// the host makes that table afresh whole.
+    fn table_cbv(
+        &mut self,
+        load: Site,
+        first: u8,
+        sampler: bool,
+        props: (u32, u32),
+        per_lane: bool,
+    ) -> Option<V> {
+        use super::shader::USER_TABLE_CBV;
+        // The user-data dwords below which a table's word is still added: the
+        // host's root signature holds 64 dwords for every stage's user data
+        // and root views together (5 Dec: graphics programs had 8 to 20).
+        const ROOM: u32 = 24;
+        if sampler || props.0 & 0xFF != 13 {
+            return None;
+        }
+        let a = *self.scalar.get(&load)?;
+        let rp = *self.x.native.layout.get(a.param)?;
+        if rp.root != RootType::Table {
+            return None;
+        }
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem { offset, soffset, .. } = &li.fields else {
+            return None;
+        };
+        // The byte in the table the descriptor begins at: the base
+        // register's offset from the table's start plus the load's own.
+        let byte = a
+            .offset
+            .wrapping_add(*offset as u32)
+            .wrapping_add(4 * u32::from(first));
+        let fixed = a.dynamic.is_none()
+            && !per_lane
+            && matches!(soffset, Operand::Scalar { code: NULL, .. });
+        // The table's constant buffers by its used-resource entries: the
+        // slot (32 bytes) of the first and how many slots up to the last.
+        let cbvs = || {
+            self.x
+                .native
+                .used
+                .iter()
+                .filter(|u| u.root == RootType::Table && u.slot == rp.slot && u.kind == ResourceType::Cbv)
+        };
+        let listed = cbvs().any(|u| u.table_offset_dwords.checked_mul(4) == Some(byte));
+        let low = cbvs().map(|u| u.table_offset_dwords / 8).min();
+        let high = cbvs().map(|u| u.table_offset_dwords / 8).max();
+        if fixed
+            && listed
+            && let (Some(k0), Some(last)) = (low, high)
+            && k0 <= 0xFFFF
+            && last - k0 < 0xFFFF
+        {
+            let span = last - k0 + 1;
+            let known = self
+                .user_reads
+                .values()
+                .any(|u| u.root == RootType::Other(USER_TABLE_CBV) && u.slot == rp.slot);
+            if known || self.s.user_data < ROOM {
+                let word = self.host_word(RootType::Other(USER_TABLE_CBV), rp.slot, k0 | span << 16);
+                let after = self.s.m.i32(byte / 32 - k0);
+                return Some(self.s.m.bin(self.cur, Bin::Add, word, after));
+            }
+        }
+        self.note_table_cbv_computed(rp.slot);
+        None
+    }
+
+    /// A constant buffer (`props` kind 13) whose descriptor the code picks
+    /// by a condition, a join or per lane: each table it may come from is
+    /// noted ([`Self::note_table_cbv_computed`]).
+    fn table_cbv_computed(&mut self, src: &Source, sampler: bool, props: (u32, u32)) {
+        if sampler || props.0 & 0xFF != 13 {
+            return;
+        }
+        let slots: Vec<u8> = src
+            .leaves()
+            .into_iter()
+            .filter_map(|leaf| match leaf {
+                Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
+                    .scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .filter(|p| p.root == RootType::Table)
+                    .map(|p| p.slot),
+                _ => None,
+            })
+            .collect();
+        for slot in slots {
+            self.note_table_cbv_computed(slot);
+        }
+    }
+
+    /// The table of root parameter `slot` is one of which the code reads a
+    /// constant buffer at an offset it computes (or that got no word): the
+    /// host makes it afresh whole, its constant buffers where the table's
+    /// base says (`HostShader::table_cbv_computed`).
+    fn note_table_cbv_computed(&mut self, slot: u8) {
+        if !self.s.table_cbv_computed.contains(&slot) {
+            self.s.table_cbv_computed.push(slot);
         }
     }
 
@@ -24902,6 +25024,20 @@ mod tests {
         assert_eq!(tprep.module().call_count("dx.op.rawBufferLoad.f32"), 0);
         let tlowered = tprep.finish();
         assert!(!tlowered.uses_resource_heap);
+        // Its constant buffer read at the index the host gives for the table
+        // (`USER_TABLE_CBV`: the first at slot 0, one slot), so that the host
+        // can make it apart from the table's UAV; no table read at an offset
+        // the code computes.
+        let word = tlowered
+            .user_data
+            .iter()
+            .find(|u| u.root == RootType::Other(super::super::shader::USER_TABLE_CBV));
+        assert!(
+            word.is_some_and(|u| u.slot == 1 && u.dword == 1 << 16),
+            "{:?}",
+            tlowered.user_data
+        );
+        assert!(tlowered.table_cbv_computed.is_empty());
     }
 
     /// W8-4:

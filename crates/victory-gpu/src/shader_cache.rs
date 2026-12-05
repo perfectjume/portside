@@ -196,9 +196,10 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         "shader.dxil"
     }
     fn version(&self) -> u32 {
-        // Bumped for VSH2 (`HostShader::uses_resource_heap`); the build
-        // fingerprint in the input also versions translator changes.
-        2
+        // Bumped for VSH2 (`HostShader::uses_resource_heap`) and for
+        // `HostShader::table_cbv_computed`; the build fingerprint in the
+        // input also versions translator changes.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -338,6 +339,9 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, s.table_cbv_computed.len() as u32);
+    out.extend(&s.table_cbv_computed);
+    // (Last: a damaged flag is told from a whole entry.)
     out.push(u8::from(s.uses_resource_heap));
     out
 }
@@ -407,6 +411,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let table_cbv_computed = r.list()?;
     let uses_resource_heap = match r.take(1)?[0] {
         0 => false,
         1 => true,
@@ -423,6 +428,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         uses_resource_heap,
+        table_cbv_computed,
     })
 }
 
@@ -458,6 +464,7 @@ mod tests {
                 shift: 5,
             }],
             uses_resource_heap: true,
+            table_cbv_computed: vec![4],
         }
     }
 

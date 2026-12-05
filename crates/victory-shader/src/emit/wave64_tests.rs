@@ -142,6 +142,7 @@ fn lowered_counted(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         uses_resource_heap: lowered.uses_resource_heap,
+        table_cbv_computed: Vec::new(),
         root_indexed_views: res.root_indexed_views,
     })
 }
@@ -282,6 +283,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         uses_resource_heap: lowered.uses_resource_heap,
+        table_cbv_computed: Vec::new(),
         root_indexed_views: res.root_indexed_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -815,6 +817,7 @@ fn lowered_with_wave(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         uses_resource_heap: lowered.uses_resource_heap,
+        table_cbv_computed: Vec::new(),
         root_indexed_views: res.root_indexed_views,
     };
     (lowered.wave_size, shader)
@@ -1109,6 +1112,7 @@ fn one_dimensional_wave32_group_skips_ticket_barrier() {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         uses_resource_heap: lowered.uses_resource_heap,
+        table_cbv_computed: Vec::new(),
         root_indexed_views: res.root_indexed_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1203,6 +1207,7 @@ fn split_lds_skips_redundant_barriers_and_keeps_raw_war_sound() {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         uses_resource_heap: lowered.uses_resource_heap,
+        table_cbv_computed: Vec::new(),
         root_indexed_views: res.root_indexed_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1383,6 +1388,7 @@ fn double_buffered_exchange_and_packed_readfirstlane_halve_barriers() {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         uses_resource_heap: lowered.uses_resource_heap,
+        table_cbv_computed: Vec::new(),
         root_indexed_views: res.root_indexed_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1615,6 +1621,7 @@ fn group_uniform_entry_early_out_preserved_with_lds_and_barrier() {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         uses_resource_heap: lowered.uses_resource_heap,
+        table_cbv_computed: Vec::new(),
         root_indexed_views: res_s.root_indexed_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -2000,6 +2007,7 @@ fn the_kept_skip_translates_to_waves_of_32_with_fewer_guards() {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             uses_resource_heap: l.uses_resource_heap,
+            table_cbv_computed: Vec::new(),
             root_indexed_views: res.root_indexed_views,
         };
         (wave, guarded, shader)

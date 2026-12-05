@@ -109,6 +109,21 @@ pub const USER_ROOT_SRV: u32 = 0x107;
 /// view-heap slot index of the bounded raw buffer UAV backing the title's root UAV
 /// at root parameter `slot` (`ResourceDescriptorHeap[idx]`).
 pub const USER_ROOT_UAV: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host computes: the
+/// CBV/SRV/UAV view-heap index of the first constant buffer of the descriptor
+/// table of root parameter `slot`; `dword` holds that buffer's slot in the
+/// table (32 bytes each) in bits 0-15 and the slots from it up to the last
+/// constant buffer (`span`) from bit 16. The code reads the table's
+/// constant buffer at slot `k` at that index plus `k` minus the first's, so
+/// that the host can make the constant buffers apart from the table's other
+/// views (which stay in the title's own slots): the title writes a draw's
+/// constants anew, and they alone need views of their own (5 Dec: about 80
+/// thousand of the 410 thousand slots a frame made afresh for whole tables
+/// were constant buffers). Not given, the host makes the table afresh whole
+/// and the dword is (the table's base >> 5) plus the first's slot. A table
+/// of which the code reads a constant buffer at an offset it computes is
+/// listed in `HostShader::table_cbv_computed` (made afresh whole).
+pub const USER_TABLE_CBV: u32 = 0x109;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -250,6 +265,9 @@ pub(crate) struct Shader {
     /// elided (propagated to `HostShader::uses_resource_heap` so the host still
     /// runs the bindless buffer heap sweep).
     pub(crate) uses_resource_heap: bool,
+    /// Root parameters of tables of which the code reads a constant buffer
+    /// at an offset it computes (`HostShader::table_cbv_computed`).
+    pub(crate) table_cbv_computed: Vec<u8>,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
     /// A compute shader with this thread-group size.
@@ -313,6 +331,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             uses_resource_heap: false,
+            table_cbv_computed: Vec::new(),
             nonuniform_handles: 0,
             threads: None,
             wave_size: None,
