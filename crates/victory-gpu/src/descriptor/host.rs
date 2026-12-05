@@ -1754,6 +1754,38 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the start, slots a newer view of other memory made stale
+/// ([`HostHeap::unmake_stale`]): made null at once, of them read through a
+/// table in that frame or the two before (a list the card has not run may
+/// still read them); left for later (`VICTORY_STALE_AFTER=1`), of them read
+/// so lately; made null later; remade meanwhile (left as they were).
+pub(crate) static STALE_NULLS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// A stale slot left for later ([`HostHeap::stale_nulls_due`]): its heap,
+/// the record its host slot was made from, the frame it went stale in, and
+/// once two frames have passed, the submissions to finish first.
+struct StaleNull {
+    heap: usize,
+    slot: u32,
+    key: u64,
+    frame: u64,
+    after: Option<u64>,
+}
+
+static STALE_LATER: std::sync::Mutex<Vec<StaleNull>> = std::sync::Mutex::new(Vec::new());
+
+/// `VICTORY_STALE_AFTER=1` (test switch, off by default): a slot a newer
+/// view of other memory makes stale is made null only once the card has
+/// finished what was recorded and in the air then (the console's views of
+/// memory that now holds another texture still read it for the frames in
+/// flight; the host's null read nothing - one-frame dark skin and leaves
+/// were seen at bursts of such slots); off: at once, as before.
+fn stale_after() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STALE_AFTER").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// When a view the title writes makes older views of other memory stale
 /// ([`Rule`]): where it starts in the block of their smallest levels, by
 /// default; `VICTORY_STALE_TEXTURES=0`: never, as before;
@@ -4574,15 +4606,75 @@ impl HostHeap {
     /// what they were made from then, become null. None of their locks is
     /// held here; one made from another record meanwhile is left as it is.
     fn unmake_stale(&self, index: u32, stale: Vec<(u32, u64)>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let later = stale_after();
+        let frame = crate::frame::current();
         for (slot, key) in stale {
             if slot == index || key == 0 {
                 continue;
             }
             let _made = self.made.lock(slot);
-            if self.made.get(slot) == Some(key) {
+            if self.made.get(slot) != Some(key) {
+                continue;
+            }
+            // Read through a table in this frame or the two before: a list
+            // the card has not run yet may read it.
+            let stamp = self.tabled_stamp(slot) & !TABLED_READ;
+            let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+            let lately = stamp != 0 && now.wrapping_sub(stamp) <= 2;
+            if later {
+                STALE_NULLS[2].fetch_add(1, Relaxed);
+                if lately {
+                    STALE_NULLS[3].fetch_add(1, Relaxed);
+                }
+                let heap = std::ptr::from_ref(self) as usize;
+                STALE_LATER.lock().unwrap_or_else(|e| e.into_inner()).push(StaleNull { heap, slot, key, frame, after: None });
+            } else {
+                STALE_NULLS[0].fetch_add(1, Relaxed);
+                if lately {
+                    STALE_NULLS[1].fetch_add(1, Relaxed);
+                }
                 self.unmake(slot);
             }
         }
+    }
+
+    /// The stale slots [`HostHeap::unmake_stale`] left for later
+    /// (`VICTORY_STALE_AFTER=1`) that are due: two frames on (the lists
+    /// recorded when they went stale are in the line by then), and the card
+    /// has finished every submission that was in the air or in the line
+    /// then. Each becomes null if it is still made from the same record.
+    pub(crate) fn stale_nulls_due(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let heap = std::ptr::from_ref(self) as usize;
+        let due: Vec<StaleNull> = {
+            let mut later = STALE_LATER.lock().unwrap_or_else(|e| e.into_inner());
+            if later.is_empty() {
+                return 0;
+            }
+            let frame = crate::frame::current();
+            let (started, finished) = crate::host::submissions();
+            let line = started + crate::queue::queued();
+            for s in later.iter_mut().filter(|s| s.heap == heap && s.after.is_none() && frame >= s.frame + 2) {
+                s.after = Some(line);
+            }
+            let (due, wait): (Vec<StaleNull>, Vec<StaleNull>) =
+                later.drain(..).partition(|s| s.heap == heap && s.after.is_some_and(|a| a <= finished));
+            *later = wait;
+            due
+        };
+        let mut nulled = 0;
+        for s in due {
+            let _made = self.made.lock(s.slot);
+            if self.made.get(s.slot) == Some(s.key) {
+                self.unmake(s.slot);
+                nulled += 1;
+                STALE_NULLS[4].fetch_add(1, Relaxed);
+            } else {
+                STALE_NULLS[5].fetch_add(1, Relaxed);
+            }
+        }
+        nulled
     }
 
     /// Title slot `index` is a table's ([`HostHeap::tabled`]). `read`: a

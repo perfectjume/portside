@@ -17168,6 +17168,11 @@ impl Meter {
                                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                                 );
+                                let [now, now_read, later, later_read, nulled, remade] = [0, 1, 2, 3, 4, 5]
+                                    .map(|i| crate::descriptor::host::STALE_NULLS[i].load(Ordering::Relaxed));
+                                tracing::info!(
+                                    "stale slots since the start (VICTORY_STALE_AFTER): made null at once {now} ({now_read} of them read through a                                      table in that frame or the two before); left until the card finished {later} ({later_read} read so lately),                                      made null then {nulled}, remade meanwhile {remade}"
+                                );
                                 // What the queue's room test (`crate::resource::room`) weighs.
                                 if let Some([budget, used, blocks, buffers, targets, line]) =
                                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))

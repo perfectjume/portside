@@ -4808,6 +4808,7 @@ impl State {
                 break;
             }
         }
+        host.stale_nulls_due();
         let pending = host.take_pending_list_flips();
         let mut promoted = 0usize;
         if !pending.is_empty() {
@@ -5209,6 +5210,7 @@ impl State {
                 }
                 host.texture_views_remade();
                 host.texture_slots_flip();
+                host.stale_nulls_due();
                 drop(sync.keep);
                 if run_pass && served && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
@@ -5433,6 +5435,7 @@ impl State {
             // whose new view's upload has run are made from that.
             host.texture_views_remade();
             host.texture_slots_flip();
+            host.stale_nulls_due();
         });
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
