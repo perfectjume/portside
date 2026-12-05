@@ -48,6 +48,13 @@ enum Val {
     Missing(Why),
 }
 
+/// Constant-buffer reads from tables (diagnostics builds): 0 given a word,
+/// 1 a computed base, 2 per lane, 3 a register offset, 4 at an offset no
+/// used-resource entry is, 5 no room for the word, 6 picked by a join, a
+/// condition or per lane.
+#[cfg(feature = "diagnostics")]
+pub static TABLE_CBV_WHY: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is a comparison sampler.
@@ -14817,15 +14824,12 @@ impl<'a> Lower<'a> {
             return None;
         }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
-        let Fields::Smem { offset, soffset, .. } = &li.fields else {
+        let Fields::Smem { soffset, .. } = &li.fields else {
             return None;
         };
-        // The byte in the table the descriptor begins at: the base
-        // register's offset from the table's start plus the load's own.
-        let byte = a
-            .offset
-            .wrapping_add(*offset as u32)
-            .wrapping_add(4 * u32::from(first));
+        // The byte in the table the descriptor begins at: the load's
+        // address as tracked (its own offset included) plus the dword.
+        let byte = a.offset.wrapping_add(4 * u32::from(first));
         let fixed = a.dynamic.is_none()
             && !per_lane
             && matches!(soffset, Operand::Scalar { code: NULL, .. });
@@ -14841,6 +14845,37 @@ impl<'a> Lower<'a> {
         let listed = cbvs().any(|u| u.table_offset_dwords.checked_mul(4) == Some(byte));
         let low = cbvs().map(|u| u.table_offset_dwords / 8).min();
         let high = cbvs().map(|u| u.table_offset_dwords / 8).max();
+        #[cfg(feature = "diagnostics")]
+        {
+            let why = if a.dynamic.is_some() {
+                1
+            } else if per_lane {
+                2
+            } else if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+                3
+            } else if !listed {
+                4
+            } else {
+                0
+            };
+            if why != 0 {
+                TABLE_CBV_WHY[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if TABLE_CBV_WHY[why].load(std::sync::atomic::Ordering::Relaxed) <= 6 {
+                    let entries: Vec<(ResourceType, u32)> = self
+                        .x
+                        .native
+                        .used
+                        .iter()
+                        .filter(|u| u.root == RootType::Table && u.slot == rp.slot)
+                        .map(|u| (u.kind, u.table_offset_dwords))
+                        .collect();
+                    eprintln!(
+                        "cbv why {why}: slot {} byte {byte} (address +{} first {first}) dynamic {:?} entries {entries:?}",
+                        rp.slot, a.offset, a.dynamic
+                    );
+                }
+            }
+        }
         if fixed
             && listed
             && let (Some(k0), Some(last)) = (low, high)
@@ -14852,6 +14887,9 @@ impl<'a> Lower<'a> {
                 .user_reads
                 .values()
                 .any(|u| u.root == RootType::Other(USER_TABLE_CBV) && u.slot == rp.slot);
+            #[cfg(feature = "diagnostics")]
+            TABLE_CBV_WHY[if known || self.s.user_data < ROOM { 0 } else { 5 }]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if known || self.s.user_data < ROOM {
                 let word = self.host_word(RootType::Other(USER_TABLE_CBV), rp.slot, k0 | span << 16);
                 let after = self.s.m.i32(byte / 32 - k0);
@@ -14869,6 +14907,8 @@ impl<'a> Lower<'a> {
         if sampler || props.0 & 0xFF != 13 {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        TABLE_CBV_WHY[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let slots: Vec<u8> = src
             .leaves()
             .into_iter()
@@ -24956,9 +24996,9 @@ mod tests {
         let tbl_words = [
             0xBE83_0380u32, // s_mov_b32 s3, 0
             0x3D << 26 | 0x02 << 18 | (8 << 6) | (2 >> 1),
-            125 << 25,      // s_load_dwordx4 s[8:11], s[2:3], 0 (Table CBV)
+            (125 << 25) | 32, // s_load_dwordx4 s[8:11], s[2:3], 32 (Table CBV)
             0x3D << 26 | 0x02 << 18 | (12 << 6) | (2 >> 1),
-            (125 << 25) | 32, // s_load_dwordx4 s[12:15], s[2:3], 32 (Table UAV)
+            125 << 25,      // s_load_dwordx4 s[12:15], s[2:3], 0 (Table UAV)
             0x3D << 26 | 0x0A << 18 | (16 << 6) | (8 >> 1),
             125 << 25,      // s_buffer_load_dwordx4 s[16:19], s[8:11], 0
             0x7E02_0210,
@@ -24978,7 +25018,7 @@ mod tests {
                 UsedResource {
                     kind: ResourceType::Cbv,
                     root: RootType::Table,
-                    table_offset_dwords: 0,
+                    table_offset_dwords: 8,
                     lower_bound: 0,
                     stride: 0,
                     dwords: 4,
@@ -24988,7 +25028,7 @@ mod tests {
                 UsedResource {
                     kind: ResourceType::Uav,
                     root: RootType::Table,
-                    table_offset_dwords: 8,
+                    table_offset_dwords: 0,
                     lower_bound: 0,
                     stride: 0,
                     dwords: 4,
@@ -25025,15 +25065,16 @@ mod tests {
         let tlowered = tprep.finish();
         assert!(!tlowered.uses_resource_heap);
         // Its constant buffer read at the index the host gives for the table
-        // (`USER_TABLE_CBV`: the first at slot 0, one slot), so that the host
-        // can make it apart from the table's UAV; no table read at an offset
-        // the code computes.
+        // (`USER_TABLE_CBV`: the first at slot 1, one slot; the load's own
+        // offset, 32, counted once: 5 Dec the first build added it twice and
+        // found no entry for most reads), so that the host can make it apart
+        // from the table's UAV; no table read at an offset the code computes.
         let word = tlowered
             .user_data
             .iter()
             .find(|u| u.root == RootType::Other(super::super::shader::USER_TABLE_CBV));
         assert!(
-            word.is_some_and(|u| u.slot == 1 && u.dword == 1 << 16),
+            word.is_some_and(|u| u.slot == 1 && u.dword == 1 | 1 << 16),
             "{:?}",
             tlowered.user_data
         );

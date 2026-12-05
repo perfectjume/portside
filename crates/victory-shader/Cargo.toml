@@ -42,3 +42,7 @@ windows = { workspace = true, features = [
 
 [lints]
 workspace = true
+
+[[example]]
+name = "cbvwhy"
+required-features = ["diagnostics"]
