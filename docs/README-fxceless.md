@@ -332,7 +332,5 @@ title's data folder.
 
 ## License
 
-GPL-3.0-or-later. See [historical GPL license](LICENSE-GPL-3.0.txt).
+GPL-3.0-or-later. See [LICENSE](../LICENSE).
 
-This is an archived upstream README. Its license statement describes that upstream
-version, not the current Portside proprietary terms; see [Portside LICENSE](../LICENSE).

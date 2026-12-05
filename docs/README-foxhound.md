@@ -183,8 +183,5 @@ commit and its author.
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [historical GPL license](LICENSE-GPL-3.0.txt); the one file that is not covered is named in
-[asset-policy.md](asset-policy.md).
-
-This is an archived upstream README. Its license statement describes that upstream
-version, not the current Portside proprietary terms; see [Portside LICENSE](../LICENSE).
+GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not covered is named in
+[docs/asset-policy.md](docs/asset-policy.md).
