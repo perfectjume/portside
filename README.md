@@ -392,5 +392,10 @@ A tree of other people's work with a little on top; the history is kept.
 
 ## License
 
-GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](LICENSE); the one file
-that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+Portside's project-owned portions are proprietary — **All rights reserved**.
+See [LICENSE](LICENSE) for the current terms and third-party exclusions.
+Previously granted GPL rights and upstream credits are preserved. The historical
+GPL text is in [docs/LICENSE-GPL-3.0.txt](docs/LICENSE-GPL-3.0.txt).
+The FFmpeg-derived XMA decoder and tables retain their existing GPL terms;
+redistribution of a combined work requires compliance with applicable licenses.
+The BCPack exception is described in [docs/asset-policy.md](docs/asset-policy.md).
