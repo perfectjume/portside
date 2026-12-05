@@ -1,0 +1,40 @@
+[package]
+name = "portside"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The game layer's program: portside-runtime.exe (the launcher is Portside.exe).
+[[bin]]
+name = "portside-runtime"
+path = "src/main.rs"
+
+[dependencies]
+portside-core.workspace = true
+portside-pe.workspace = true
+portside-loader.workspace = true
+portside-hle.workspace = true
+portside-shader = { workspace = true, features = ["host"] }
+portside-game.workspace = true
+portside-formats.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "portside-core/diagnostics",
+    "portside-hle/diagnostics",
+    "portside-loader/diagnostics",
+    "portside-shader/diagnostics",
+]
+
+[lints]
+workspace = true

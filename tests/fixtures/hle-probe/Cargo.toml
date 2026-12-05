@@ -1,7 +1,7 @@
-# A tiny stand-in for an Xbox title, used by victory-loader's integration
+# A tiny stand-in for an Xbox title, used by portside-loader's integration
 # tests. It is NOT a workspace member: the tests build it on demand into its
 # own target directory. It imports from DLLs that do not exist on a PC
-# (via raw-dylib), so it can only work when loaded through victory-loader.
+# (via raw-dylib), so it can only work when loaded through portside-loader.
 [package]
 name = "hle-probe"
 version = "0.0.0"

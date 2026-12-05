@@ -21,7 +21,7 @@ const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
-    ".victory-root",
+    ".portside-root",
     "pre-commit",
     "LICENSE",
     "LICENSE-MIT",
@@ -30,7 +30,7 @@ const ALLOWED_NAMES: &[&str] = &[
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
+    "crates/portside-formats/src/bcpack-tables.bin",
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 )];
 

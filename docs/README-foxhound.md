@@ -1,6 +1,6 @@
 # foxhound
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
+A fork of [the original layer](https://github.com/Marvisak), a compatibility layer that runs an Xbox Series title
 natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
 DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
 stalls at scene cuts.
@@ -26,11 +26,11 @@ own count, in the opening scenes unless noted.
 What is known to be wrong:
 
 - **No ray tracing.** The title traces its indirect light, reflections and lamp shadows in its own compute
-  shaders. They are off (`VICTORY_BVH_BUILDER=1` turns them on: about 3 fps and a broken picture today). An
+  shaders. They are off (`PORTSIDE_BVH_BUILDER=1` turns them on: about 3 fps and a broken picture today). An
   estimate stands in for indirect light and for reflections of opaque surfaces: rooms are lit, but reflections
   are blurry, and in cutscenes they can still show the sky's bright colour.
 - **Left out:** the heat-haze / in-scattering pass (it smears blocks of pixels, also on water) and the decal
-  heap's defragmentation (5.6 ms of GPU a frame). `VICTORY_LEAVE_OUT` names them.
+  heap's defragmentation (5.6 ms of GPU a frame). `PORTSIDE_LEAVE_OUT` names them.
 - **Hitches:** some single frames of 70-190 ms in cutscenes while the title streams.
 - **Frame rate:** the title runs at 30 fps. `-Fps 60` lets frames start every 1/60 s, but the layer itself costs
   about 33 ms a frame today, so it stays near 30. 60 fps is the goal.
@@ -55,15 +55,15 @@ What is known to be wrong:
 ```powershell
 git clone https://github.com/readmet3xt-lab/foxhound
 cd foxhound
-cargo build --release --locked -p victory
+cargo build --release --locked -p portside
 ```
 
 The diagnostics build (frame timelines, captures, GPU timing) is optional:
-`cargo build --locked --profile diag -p victory --features diagnostics`.
+`cargo build --locked --profile diag -p portside --features diagnostics`.
 
 ## Set up
 
-1. **Point it at your copy.** Copy `victory.example.toml` to `victory.toml` (git-ignored) and set `game_dir` to
+1. **Point it at your copy.** Copy `portside.example.toml` to `portside.toml` (git-ignored) and set `game_dir` to
    your dump's folder. Keep your files **outside** this repository; the tools refuse otherwise.
 
    ```toml
@@ -77,17 +77,17 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
    at its `bin\x64` folder:
 
    ```powershell
-   [Environment]::SetEnvironmentVariable('VICTORY_STREAMLINE_DIR', 'D:\sdk\streamline-sdk-v2.14.16\bin\x64', 'User')
+   [Environment]::SetEnvironmentVariable('PORTSIDE_STREAMLINE_DIR', 'D:\sdk\streamline-sdk-v2.14.16\bin\x64', 'User')
    ```
 
-   Check it without the title: `target\release\victory.exe upscaler-check --device` (and `--present` for Frame
+   Check it without the title: `target\release\portside-runtime.exe upscaler-check --device` (and `--present` for Frame
    Generation). Details: [docs/dlss.md](docs/dlss.md). Without Streamline the launcher runs without DLSS.
 
 3. **Translate the shaders ahead** (a few minutes, once per new build of foxhound):
 
    ```powershell
-   $env:VICTORY_HOST_WAVE = '32'   # NVIDIA runs 32-lane waves; leave it out on AMD
-   target\release\victory.exe shaders
+   $env:PORTSIDE_HOST_WAVE = '32'   # NVIDIA runs 32-lane waves; leave it out on AMD
+   target\release\portside-runtime.exe shaders
    ```
 
 ## Run
@@ -104,44 +104,44 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 | `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
 | `-Build diag` | the diagnostics build |
-| `-More @{VICTORY_X='1'}` | add or override any switch |
+| `-More @{PORTSIDE_X='1'}` | add or override any switch |
 
 Full screen: start the game, then run `.\scripts\fullscreen.ps1` in another window (borderless, the size of the
 monitor the game is on).
 
-Logs go to `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`. Close the game window to quit.
+Logs go to `%LOCALAPPDATA%\portside\logs`, saves to `%LOCALAPPDATA%\portside\data`. Close the game window to quit.
 
 ### Warming up (once per build or driver)
 
 The first run of a build compiles pipelines while playing and stutters. Runs write down every pipeline the title
-makes (`VICTORY_PIPELINE_BOOK=1`, set by the launcher); afterwards make them all ahead:
+makes (`PORTSIDE_PIPELINE_BOOK=1`, set by the launcher); afterwards make them all ahead:
 
 ```powershell
-$env:VICTORY_HOST_WAVE = '32'
-target\release\victory.exe warm
+$env:PORTSIDE_HOST_WAVE = '32'
+target\release\portside-runtime.exe warm
 ```
 
 The NVIDIA driver keeps its compiled pipelines **per program path**: a build run from another folder starts cold.
 
 ## Switches worth knowing
 
-Every `VICTORY_...` switch is described in a comment where the code reads it. The launcher's full set is in
+Every `PORTSIDE_...` switch is described in a comment where the code reads it. The launcher's full set is in
 `scripts/play-foxhound.ps1`; these are the ones foxhound added or changed:
 
 | Switch | Launcher | What |
 |---|---|---|
-| `VICTORY_DLSS`, `VICTORY_DLSS_MODE` | `quality` | DLSS Super Resolution through the title's FidelityFX dispatch |
-| `VICTORY_FRAMEGEN` | off (`-FrameGen`) | DLSS Frame Generation, with the picture before the HUD tagged |
-| `VICTORY_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (image patched) |
-| `VICTORY_SOFT_VIEWS` | `copies` | the title's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
-| `VICTORY_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
-| `VICTORY_AMBIENT`, `VICTORY_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |
-| `VICTORY_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
-| `VICTORY_PRELUDE_UPLOADS`, `VICTORY_SHOW_NEW_LATER`, `VICTORY_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
-| `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
-| `VICTORY_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
-| `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
-| `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
+| `PORTSIDE_DLSS`, `PORTSIDE_DLSS_MODE` | `quality` | DLSS Super Resolution through the title's FidelityFX dispatch |
+| `PORTSIDE_FRAMEGEN` | off (`-FrameGen`) | DLSS Frame Generation, with the picture before the HUD tagged |
+| `PORTSIDE_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (image patched) |
+| `PORTSIDE_SOFT_VIEWS` | `copies` | the title's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
+| `PORTSIDE_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
+| `PORTSIDE_AMBIENT`, `PORTSIDE_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |
+| `PORTSIDE_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
+| `PORTSIDE_PRELUDE_UPLOADS`, `PORTSIDE_SHOW_NEW_LATER`, `PORTSIDE_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
+| `PORTSIDE_SYNC_IN_PLACE`, `PORTSIDE_SPANS_QUICK`, `PORTSIDE_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
+| `PORTSIDE_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
+| `PORTSIDE_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
+| `PORTSIDE_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
 
 ## How it works, and the findings
 
@@ -163,18 +163,18 @@ checks the asset policy.
 A tree of other people's work with more on top; the history is kept, and commits taken from elsewhere name the
 commit and its author.
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors: the loader, the runtime
+- **[The original layer](https://github.com/Marvisak)** by Marvisak and its contributors: the loader, the runtime
   services, the Direct3D 12 back end and the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** and the people whose pull requests it carries.
-- **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**: the submission line, write
+- **[fxceless's fork](https://github.com/fxceless)** and the people whose pull requests it carries.
+- **[avatarmanz's fork](https://github.com/avatarmanz)**: the submission line, write
   guards, relay and much of the speed work this fork starts from.
 - **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**: the base this fork was taken from.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: native 1440p output, the FidelityFX path on Series X,
+- **[DexNom's fork](https://github.com/DexNom)**: native 1440p output, the FidelityFX path on Series X,
   ray tracing fixes.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**: the light estimate, renderer
+- **[Belobug's fork](https://github.com/Belobug)**: the light estimate, renderer
   ports (constants heap in place, heap records), texture upload order, the frame rate switch; ported commits name
   their source.
-- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**, **[myokex/victory-amd](https://github.com/myokex/victory-amd)**
+- **[FQY55kai's fork](https://github.com/FQY55kai)**, **[myokex's fork](https://github.com/myokex)**
   (with Spexivus, joroyt and tightfall), Joshua Odom, **Geckomacabre** and **cxy0072019-sketch**.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same title behaves under another
   layer; no code of it is here.

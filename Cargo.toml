@@ -13,15 +13,15 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-victory-core = { path = "crates/victory-core" }
-victory-pe = { path = "crates/victory-pe" }
-victory-loader = { path = "crates/victory-loader" }
-victory-hle = { path = "crates/victory-hle" }
-victory-gpu = { path = "crates/victory-gpu" }
-victory-shader = { path = "crates/victory-shader" }
-victory-formats = { path = "crates/victory-formats" }
-victory-pipeline = { path = "crates/victory-pipeline" }
-victory-game = { path = "crates/victory-game" }
+portside-core = { path = "crates/portside-core" }
+portside-pe = { path = "crates/portside-pe" }
+portside-loader = { path = "crates/portside-loader" }
+portside-hle = { path = "crates/portside-hle" }
+portside-gpu = { path = "crates/portside-gpu" }
+portside-shader = { path = "crates/portside-shader" }
+portside-formats = { path = "crates/portside-formats" }
+portside-pipeline = { path = "crates/portside-pipeline" }
+portside-game = { path = "crates/portside-game" }
 
 # External crates
 anyhow = "1.0.104"
@@ -74,7 +74,7 @@ debug = "line-tables-only"
 lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p victory --features diagnostics`),
+# feature (`cargo build --profile diag -p portside --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"

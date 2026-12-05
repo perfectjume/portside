@@ -21,14 +21,14 @@ The pinned toolchain targets MSVC. With `clang`, `lld` and
 
 ```sh
 cargo install --locked cargo-xwin
-cargo xwin build --release --locked -p victory --target x86_64-pc-windows-msvc
+cargo xwin build --release --locked -p portside --target x86_64-pc-windows-msvc
 ```
 
 `cargo-xwin` downloads Microsoft's C runtime and Windows SDK, which come under
 Microsoft's licence terms.
 
 The program is then at
-`target/x86_64-pc-windows-msvc/release/victory.exe`.
+`target/x86_64-pc-windows-msvc/release/portside-runtime.exe`.
 
 ## Running
 
@@ -36,14 +36,14 @@ Use your own dump. Change the three paths to yours:
 
 ```sh
 env GAMEID=umu-default \
-    WINEPREFIX="$HOME/Games/victory-prefix" \
+    WINEPREFIX="$HOME/Games/portside-prefix" \
     PROTONPATH="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
-    umu-run /path/to/victory.exe \
+    umu-run /path/to/portside-runtime.exe \
     play /path/to/dump/game_scarlett_master.exe --dlss off --no-framegen-ready
 ```
 
 Logs are in the prefix, under
-`drive_c/users/steamuser/AppData/Local/victory/logs`.
+`drive_c/users/steamuser/AppData/Local/portside/logs`.
 
 ## Shader compiler crash with proton-cachyos
 
@@ -63,7 +63,7 @@ In each run, one translated compute shader had no `host pipeline` line after it
 in the layer's log, so it is the likely trigger (the driver does not name it):
 
 1. first run: `4e296b1885c37b29`;
-2. second run, with that one added to `VICTORY_LEAVE_OUT`: `8bb272e763f76148`.
+2. second run, with that one added to `PORTSIDE_LEAVE_OUT`: `8bb272e763f76148`.
 
 Switching to Proton Experimental avoided this without leaving either shader
 out. The two setups differ in more than the vkd3d-proton version, so which
@@ -77,7 +77,7 @@ If you have to stay on the other Proton, a shader can be skipped, at the cost
 of whatever it draws or computes. Keep the two the launcher already leaves out:
 
 ```sh
---set VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298,<hash>
+--set PORTSIDE_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298,<hash>
 ```
 
 This got past the first shader only to stop at the second.

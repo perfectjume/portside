@@ -9,7 +9,7 @@ limit. See [Microsoft's page file guidance](https://learn.microsoft.com/en-us/tr
 ## Check the failure
 
 In Event Viewer, check **Windows Logs > System** for **Resource-Exhaustion-Detector,
-event 2004** near the exit. In the VIctory log, look for `memory allocation of`
+event 2004** near the exit. In the Portside log, look for `memory allocation of`
 or `left to commit`. An application error with `0xc0000409` needs context:
 the allocation failure and the system event can identify a Rust out-of-memory
 abort. For GPU pressure, check **Dedicated GPU memory** and **Shared GPU memory**
@@ -35,7 +35,7 @@ initial test small. The following command uses the title's upscaler and a
 F1 preferences can override launcher options.
 
 ```powershell
-.\target\release\victory.exe play 'D:\Games\MyDump\game_scarlett_master.exe' --series-s --dlss off --no-framegen-ready --fps 30
+.\target\release\portside-runtime.exe play 'D:\Games\MyDump\game_scarlett_master.exe' --series-s --dlss off --no-framegen-ready --fps 30
 ```
 
 ## Reproduction on 32 GB RAM and an 8 GB RTX 3060 Ti
@@ -45,8 +45,8 @@ reached the menu, then exited while loading the first scene. Windows logged
 event 2004 before the exit. The system commit limit was 32,686 MiB, with no
 active page file. A retry with two pipeline workers reached 32,647 MiB of
 system commit while 7,620 MiB of physical RAM was still available. Its next
-reported failure was a 2,228,240-byte allocation. Turning off `VICTORY_THIN`
-and setting `VICTORY_JOIN_PARTS=1` also reached the commit limit and exited.
+reported failure was a 2,228,240-byte allocation. Turning off `PORTSIDE_THIN`
+and setting `PORTSIDE_JOIN_PARTS=1` also reached the commit limit and exited.
 The last in-process report before the original exit showed approximately
 1,380 MiB of local GPU memory used against a 7,256 MiB budget.
 
@@ -75,8 +75,8 @@ gave these results during the opening cutscene:
 | DLSS Balanced, with its own cache | Black picture with subtitles despite successful DLSS dispatches |
 | Internal upscaler from #68, default 3,072 MiB target reserve | Black picture with subtitles |
 | Internal upscaler, 1,536 MiB target reserve | Black picture even after the unused target reserve went to zero |
-| Internal upscaler, 1,536 MiB target reserve, `VICTORY_THIN=0`, `VICTORY_JOIN_PARTS=1` | 3D street scene visible, with dark areas and the texture queue still waiting for room |
-| DLSS Balanced, 1,536 MiB target reserve, `VICTORY_THIN=0`, `VICTORY_JOIN_PARTS=1` | Black picture returned. DLSS dispatches continued to succeed |
+| Internal upscaler, 1,536 MiB target reserve, `PORTSIDE_THIN=0`, `PORTSIDE_JOIN_PARTS=1` | 3D street scene visible, with dark areas and the texture queue still waiting for room |
+| DLSS Balanced, 1,536 MiB target reserve, `PORTSIDE_THIN=0`, `PORTSIDE_JOIN_PARTS=1` | Black picture returned. DLSS dispatches continued to succeed |
 
 The internal-upscaler runs with the smaller reserve used the same build and
 save, with a cache that warmed between runs. Synchronous recording is a
@@ -90,22 +90,22 @@ unverified.
 - fxceless reports a similar allocation abort during a scene transition with
   32 GB RAM and a 16 GB GPU. An open proposal throttles pipeline workers and
   pauses speculative prewarming as commit headroom falls.
-  [Report #771](https://github.com/fxceless/victory-fork/issues/771),
-  [proposal #777](https://github.com/fxceless/victory-fork/pull/777)
-- A VIctory-NVIDIA report on a 16 GB RAM machine found pressure on shared GPU
+  Report #771 (fxceless's project),
+  proposal #777 (fxceless's project)
+- A Portside report on a 16 GB RAM machine found pressure on shared GPU
   memory. The author used CPU-mapped VRAM for some buffers. The launcher work
   was later made opt-in and predates the current foxhound base.
-  [Report #6](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/6),
-  [follow-up #8](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/8)
+  upstream Report #6,
+  upstream follow-up #8
 - DexNom reports a repeatable game breakpoint after reaching the world on a
   different 8 GB GPU. Matching the failure signature helps separate that
   issue from Windows commit exhaustion.
-  [Report #104](https://github.com/DexNom/VIctory/pull/104)
-- Two open proposals on VIctory-NVIDIA address the Series S upscaler and the
+  Report #104 (DexNom's project)
+- Two open proposals on Portside address the Series S upscaler and the
   VRAM kept for future render targets. Both can be evaluated separately from
   Windows paging.
-  [Upscaler #68](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/68),
-  [render target reserve #76](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/76)
+  upstream Upscaler #68,
+  upstream render target reserve #76
 - Another tester saw missing character geometry that returned with `THIN`
   and `JOIN_PARTS` disabled on a different GPU.
-  [Recording mode #66](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/66)
+  upstream Recording mode #66

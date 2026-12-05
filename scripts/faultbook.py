@@ -1,5 +1,5 @@
 """Reads the books of write faults a diagnostics run writes
-(`VICTORY_FAULT_BOOK=<file>`, `crates/victory-gpu/src/faultbook.rs`): what the
+(`PORTSIDE_FAULT_BOOK=<file>`, `crates/portside-gpu/src/faultbook.rs`): what the
 title's faults on guarded view memory cost, per frame, and which blocks fault
 again and again.
 
@@ -76,7 +76,7 @@ def book(path, freq):
     unlocked = [r for r in rs if r[5] == 11]
     if unlocked:
         took = [r[3] / 1000 for r in unlocked]
-        print("faults without the lock (VICTORY_FAULT_UNLOCKED), per frame %.1f" % (len(unlocked) / n_frames))
+        print("faults without the lock (PORTSIDE_FAULT_UNLOCKED), per frame %.1f" % (len(unlocked) / n_frames))
         print("  in it (us): " + spread(took))
         print("  per frame: %.2f ms; other views told: %.2f a fault" % (
             sum(took) / 1000 / n_frames, sum(r[2] for r in unlocked) / len(unlocked)))
@@ -113,7 +113,7 @@ def book(path, freq):
         len(hot), sum(faults_of[b] for b in hot) / n_frames, (len(locked) + len(unlocked)) / n_frames))
 
     # From a block's taking (made read-only) to its next fault: what a longer
-    # rest (VICTORY_GUARD_REST) would leave out.
+    # rest (PORTSIDE_GUARD_REST) would leave out.
     taken_at = {}
     after = []
     for r in rs:

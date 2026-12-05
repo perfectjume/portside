@@ -1,5 +1,5 @@
 @echo off
-rem One-click GTA VI on VIctory-NVIDIA (DLSS + frame generation). ASCII only.
+rem One-click GTA VI on Portside (DLSS + frame generation). ASCII only.
 rem   PLAY_FRAMEGEN.cmd          menu
 rem   PLAY_FRAMEGEN.cmd 1..6     start that mode directly
 rem   PLAY_FRAMEGEN.cmd check    only show paths and what is ready
@@ -21,7 +21,7 @@ set "PICK=%~1"
 if not "%PICK%"=="" goto :run
 
 echo ================================================
-echo   GTA VI - VIctory-NVIDIA, DLSS + frame generation
+echo   GTA VI - Portside, DLSS + frame generation
 echo   (RTX 50: frame generation 4x automatically)
 echo ================================================
 echo   1. Series X 1440p + DLSS Quality + frame gen   (recommended)

@@ -18,7 +18,7 @@ public static class FullWin {
 [void][FullWin]::SetProcessDPIAware()
 $p = $null
 for ($i = 0; $i -lt 180 -and -not $p; $i++) {
-    $p = Get-Process victory -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    $p = Get-Process portside -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
     if (-not $p) { Start-Sleep 1 }
 }
 if (-not $p) { 'no game window'; return }
