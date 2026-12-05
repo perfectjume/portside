@@ -1,5 +1,7 @@
 # Portside on NVIDIA
 
+Created by **Renjume** ([perfectjume](https://github.com/perfectjume) on GitHub).
+
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer to get there.
@@ -368,6 +370,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
+- **Portside** by **Renjume** ([perfectjume](https://github.com/perfectjume)):
+  this fork's own changes, its name and the Portside launcher. It is built on:
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
   readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
 - **[The original layer](https://github.com/Marvisak)** by Marvisak and its
@@ -394,3 +398,7 @@ A tree of other people's work with a little on top; the history is kept.
 
 GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](LICENSE); the one file
 that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+
+Portside's own changes are Copyright (C) 2026 Renjume and are released under the
+same license, GPL-3.0-or-later. The parts written by the people under Credits
+stay theirs, under that same license.

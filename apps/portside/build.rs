@@ -15,6 +15,10 @@
 /// FileDescription and ProductName (see `crates/portside-gpu/src/brand.rs`).
 const SHOWN_DESCRIPTION: &str = "Grand Theft Auto VI (Portside)";
 const SHOWN_PRODUCT: &str = "Portside";
+/// Who made Portside (CompanyName, the publisher Task Manager shows) and its copyright line;
+/// the upstream authors keep theirs (README, Credits and License).
+const SHOWN_AUTHOR: &str = "Renjume";
+const SHOWN_COPYRIGHT: &str = "Portside changes © 2026 Renjume. GPL-3.0-or-later; upstream authors: README Credits.";
 const RT_VERSION: u16 = 16;
 const LANG_EN_US: u16 = 0x0409;
 
@@ -72,8 +76,10 @@ fn version_resource() -> Vec<u8> {
     }
     let text = |key: &str, value: &str| version_node(key, 1, &utf16z(value), value.encode_utf16().count() as u16 + 1, &[]);
     let strings = [
+        text("CompanyName", SHOWN_AUTHOR),
         text("FileDescription", SHOWN_DESCRIPTION),
         text("FileVersion", &dotted),
+        text("LegalCopyright", SHOWN_COPYRIGHT),
         text("ProductName", SHOWN_PRODUCT),
         text("ProductVersion", &dotted),
     ];
