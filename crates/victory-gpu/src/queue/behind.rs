@@ -2198,6 +2198,36 @@ pub(super) fn present(
         // The frame's own present: nothing of the next frame is made while the card runs this one.
         wait_card_behind(asked, 0);
     }
+    if lag_hist() {
+        note_card_lag(asked);
+    }
+}
+
+/// `VICTORY_LAG_HIST=1` (diagnostics; off by default): when the title's present returns, how many
+/// of its presents the card has not finished yet (the title then writes the next frame's memory
+/// while the card may still read that many frames'), counted for the frame-rate line.
+fn lag_hist() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAG_HIST").is_some_and(|v| v == "1"))
+}
+
+/// Presents the card has finished (all begun before each was sent has run), as last looked at.
+static PRESENTS_DONE: AtomicU64 = AtomicU64::new(0);
+/// Times the title's present returned with 0, 1, ... 7+ of its presents not finished by the card.
+static LAG_HIST: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static LAG_MOST: AtomicU64 = AtomicU64::new(0);
+
+fn note_card_lag(asked: u64) {
+    let (_, finished) = crate::host::submissions();
+    let sent = PRESENTS_SENT.load(Acquire);
+    let mut done = PRESENTS_DONE.load(Relaxed);
+    while done < sent && PRESENT_MARKS[((done + 1) % 64) as usize].load(Acquire) <= finished {
+        done += 1;
+    }
+    PRESENTS_DONE.fetch_max(done, Relaxed);
+    let lag = asked.saturating_sub(done);
+    LAG_HIST[(lag as usize).min(7)].fetch_add(1, Relaxed);
+    LAG_MOST.fetch_max(lag, Relaxed);
 }
 
 /// `VICTORY_PRESENT_GPU_SYNC=1` (F1: CHARACTER GLITCH FIX; off by default): the title's present
@@ -2376,6 +2406,21 @@ pub(super) fn line(frames: f64) {
         s[CROSS_JOINED] / frames,
         s[LOOKAHEAD_HITS] / frames
     );
+    if lag_hist() {
+        let h: Vec<u64> = LAG_HIST.iter().map(|c| c.swap(0, Relaxed)).collect();
+        tracing::info!(
+            "presents the card had not finished when the title's present returned (VICTORY_LAG_HIST): 0: {}, 1: {}, 2: {},              3: {}, 4: {}, 5: {}, 6: {}, 7+: {}; most {} (since the last line)",
+            h[0],
+            h[1],
+            h[2],
+            h[3],
+            h[4],
+            h[5],
+            h[6],
+            h[7],
+            LAG_MOST.swap(0, Relaxed)
+        );
+    }
     if s[AHEAD_ROUNDS] > 0.0 {
         tracing::info!(
             "the write watch asked ahead while the line was idle, per frame (VICTORY_SUBMIT_EARLY): {:.1} rounds, \
