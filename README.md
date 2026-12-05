@@ -364,33 +364,12 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 - [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this
   repository.
 
-## Credits
-
-A tree of other people's work with a little on top; the history is kept.
-
-- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
-  readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**,
-  **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**,
-  **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**,
-  **[DexNom/VIctory](https://github.com/DexNom/VIctory)**,
-  **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**
-  and the others foxhound's README names.
-- Everyone who sent pull requests to this fork before the move; that work is
-  in the history, on the branch that was `main` until then.
-- Testing save sharing (F1 > EXPORT SAVE / IMPORT SAVE) with their own saves, in
-  [discussion #520](https://github.com/trustno1-coder/VIctory-NVIDIA/discussions/520):
-  [DueTonight](https://github.com/DueTonight) and
-  [mikan123pro](https://github.com/mikan123pro).
-- NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time
-  from a folder you supply.
-- Much of this fork's code was written with
-  [Claude Code](https://claude.com/claude-code).
-
 ## License
 
-GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](LICENSE); the one file
-that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+Portside's project-owned portions are proprietary — **All rights reserved**.
+See [LICENSE](LICENSE) for the current terms and third-party exclusions.
+Previously granted GPL rights are preserved. Historical attribution is recorded in
+[docs/credits.md](docs/credits.md). The historical GPL text is in [docs/LICENSE-GPL-3.0.txt](docs/LICENSE-GPL-3.0.txt).
+The FFmpeg-derived XMA decoder and tables retain their existing GPL terms;
+redistribution of a combined work requires compliance with applicable licenses.
+The BCPack exception is described in [docs/asset-policy.md](docs/asset-policy.md).
