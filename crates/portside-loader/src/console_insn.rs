@@ -1018,6 +1018,41 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
 /// protection for the page's own.
 static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Code changed at run time, `start..end`: a thread that faulted there before the change finds
+/// the new bytes in its handler ([`patched_meanwhile`]).
+static PATCHED: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes `at..at + len` as changed. The caller holds `PATCHING`, so a thread waiting for it in
+/// [`patched_meanwhile`] finds the note.
+fn note_patched(at: usize, len: usize) {
+    let mut p = PATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.contains(&(at, at + len)) {
+        p.push((at, at + len));
+    }
+}
+
+/// The instruction at `rip` faulted but is no longer one of the console's: another thread
+/// replaced it (by a jump to a stub, or by plain instructions) between this thread's fault and
+/// this handler, as when two threads reach a place for the first time together. Run again, it
+/// runs the replacement. Only where code was replaced, and once per thread and place, so an
+/// instruction that faults for another reason still reaches the crash report as before.
+fn patched_meanwhile(rip: usize) -> i32 {
+    thread_local! {
+        static AGAIN: Cell<usize> = const { Cell::new(0) };
+    }
+    // Waits for a replacement under way to be noted.
+    let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+    let replaced = PATCHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(start, end)| start < rip.saturating_add(16) && rip < end);
+    if !replaced || AGAIN.with(|a| a.replace(rip)) == rip {
+        return 0;
+    }
+    CONTINUE_EXECUTION
+}
+
 /// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
 /// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page
 /// cannot be written).
@@ -1061,6 +1096,9 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         };
         VirtualProtect(word.cast(), 16, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
+        if done {
+            note_patched(at, N);
+        }
         done
     }
 }
@@ -1331,7 +1369,9 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `n` bytes at `rip` lie in `rip`'s page (fetched by the CPU) plus the next page
     // only when verified readable by `readable_code_len`.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((mut what, mut len)) = decode::decode(code) else { return 0 };
+    let Some((mut what, mut len)) = decode::decode(code) else {
+        return patched_meanwhile(rip);
+    };
     let mut loop2_before = None;
     if what == ConsoleOnly::Clzero
         && len == 3
@@ -1370,6 +1410,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
                     std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
                     VirtualProtect(rip as *const _, len, old, &mut old);
+                    note_patched(rip, len);
                 }
             }
         }
@@ -1689,6 +1730,52 @@ mod tests {
             let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             VirtualQuery(page.cast(), &mut m, size_of_val(&m));
             assert_eq!(m.Protect, PAGE_EXECUTE_READ);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn a_thread_that_faulted_before_another_replaced_the_instruction_runs_it_again() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: memory of our own, read and written within its page.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            // `insertq xmm1, xmm1, 8, 24` (f2 0f 78 c9 08 18), as in the crash of 5 Dec, and
+            // after it bytes no processor runs (`0f 0b` is ud2, `0f ff` is ud0).
+            let code = [0xf2, 0x0f, 0x78, 0xc9, 0x08, 0x18, 0xc3];
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.add(16), code.len());
+            std::ptr::copy_nonoverlapping([0x0f, 0xff, 0xc0].as_ptr(), page.add(256), 3);
+            let at = page as usize + 16;
+            let mut context: CONTEXT = std::mem::zeroed();
+            // The first thread: emulated, and (by default) replaced by a jump to a stub.
+            context.Rip = at as u64;
+            assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+            assert_eq!(context.Rip, at as u64 + 6);
+            if patches_sse4a() {
+                assert_eq!(*page.add(16), 0xe9, "a jump now");
+                // The second one faulted on the old bytes; its handler finds the jump: it runs
+                // it (where the crash report was).
+                let second = std::thread::spawn(move || {
+                    let mut context: CONTEXT = std::mem::zeroed();
+                    context.Rip = at as u64;
+                    let first = emulate(&mut context);
+                    let rip_after = context.Rip;
+                    // Again at the same place: not run a third time.
+                    let again = emulate(&mut context);
+                    (first, rip_after, again)
+                })
+                .join()
+                .unwrap();
+                assert_eq!(second, (CONTINUE_EXECUTION, at as u64, 0));
+            }
+            // Bytes no one replaced still go to the crash report.
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = page as u64 + 256;
+            assert_eq!(emulate(&mut context), 0);
+            // (The page goes: its notes too, as no title code does.)
+            let span = page as usize..page as usize + 4096;
+            PATCHED.lock().unwrap().retain(|&(start, _)| !span.contains(&start));
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
     }
