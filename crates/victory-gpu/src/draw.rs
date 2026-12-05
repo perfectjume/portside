@@ -119,11 +119,14 @@ fn table_stats() -> bool {
 }
 
 /// Tables made afresh, their slots, their constant buffers, the tables holding one, those
-/// tables' constant-buffer spans and their slots up to the last constant buffer.
-static TABLE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// tables' constant-buffer spans and their slots up to the last constant buffer; then
+/// draws' tables holding constant buffers by the way they went: [6] apart, [7] the slots
+/// made apart, whole for [8] no word, [9] read at a computed offset, [10] indexed, [11] too
+/// long a span, [12] past the title's slots the host has, [13] apart switched off.
+static TABLE_STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 /// [`TABLE_STATS`] since the last call, when [`table_stats`] is on.
-pub(crate) fn take_table_stats() -> Option<[u64; 6]> {
+pub(crate) fn take_table_stats() -> Option<[u64; 14]> {
     table_stats().then(|| TABLE_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed)))
 }
 
@@ -7231,6 +7234,18 @@ impl State {
             if heap.samplers() || (table - heap.start) % 32 != 0 {
                 continue;
             }
+            if group.has_cbv && table_stats() {
+                let why = match group.cbv_apart {
+                    None => 8,
+                    Some(_) if !cbv_apart_on() => 13,
+                    Some(_) if group.cbv_computed => 9,
+                    Some(_) if !group.indexed.is_empty() => 10,
+                    Some((_, span)) if !(1..=64).contains(&span) => 11,
+                    Some(_) if group.needs_snapshot(heap, host.count(), table) => 12,
+                    Some(_) => 6,
+                };
+                TABLE_STATS[why].fetch_add(1, Ordering::Relaxed);
+            }
             // Its constant buffers apart, its other views read in the
             // title's own slots as a table without constant buffers is.
             if let Some((k0, span)) = group.cbv_apart
@@ -7589,6 +7604,7 @@ impl State {
                 .count() as u64;
             TABLE_STATS[0].fetch_add(1, Ordering::Relaxed);
             TABLE_STATS[1].fetch_add(u64::from(span), Ordering::Relaxed);
+            TABLE_STATS[7].fetch_add(u64::from(span), Ordering::Relaxed);
             TABLE_STATS[2].fetch_add(cbvs, Ordering::Relaxed);
             if cbvs > 0 {
                 TABLE_STATS[3].fetch_add(1, Ordering::Relaxed);

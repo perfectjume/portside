@@ -17431,6 +17431,17 @@ impl Meter {
                                     f(4),
                                     f(5)
                                 );
+                                tracing::info!(
+                                    "draws' tables with constant buffers per frame (VICTORY_TABLE_STATS): apart {:.0} (slots made apart {:.0}); whole: no word {:.0}, computed {:.0}, indexed {:.0}, long span {:.0}, past the title's slots the host has {:.0}, apart off {:.0}",
+                                    f(6),
+                                    f(7),
+                                    f(8),
+                                    f(9),
+                                    f(10),
+                                    f(11),
+                                    f(12),
+                                    f(13)
+                                );
                             }
                             #[cfg(feature = "diagnostics")]
                             {
