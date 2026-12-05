@@ -19,8 +19,7 @@ License (GPL).
 
 Third-party material is excluded from this proprietary license and remains
 subject to its applicable terms. In particular, the FFmpeg-derived XMA
-decoder and tables (crates/victory-formats/src/xma.rs and
-crates/victory-formats/src/xma/tables.rs) retain their existing licensing
+decoder and its associated tables retain their existing source-file licensing
 notices (LGPL-2.1-or-later material used under GPL-3.0-or-later). The GPL
 text is preserved in docs/LICENSE-GPL-3.0.txt. The BCPack tables identified
 in docs/asset-policy.md are not covered by this license. External libraries,
