@@ -604,7 +604,7 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     } else if f.fsr_needs_dlss {
         lines.push("FRAME GEN OFF: FSR 3 NEEDS DLSS UPSCALING ON".into());
         lines.push(match f.no_dlss {
-            Some(NoDlss::FilesMissing) => "NVIDIA DLSS FILES NOT FOUND (PORTSIDE_STREAMLINE_DIR)",
+            Some(NoDlss::FilesMissing) => "NVIDIA DLSS FILES MISSING (PORTSIDE_STREAMLINE_DIR)",
             Some(NoDlss::Card) => "THIS CARD HAS NO DLSS UPSCALING",
             _ => "DLSS UPSCALING IS OFF: LAUNCHER > DLSS TURNS IT ON",
         }.into());
