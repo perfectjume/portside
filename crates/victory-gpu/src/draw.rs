@@ -87,6 +87,24 @@ impl TablePlan {
     }
 }
 
+/// `VICTORY_TABLE_STATS=1` (measurement; off by default): what the tables made afresh in
+/// dynamic slots hold - how many slots of them are constant buffers, and how many slots only
+/// their constant buffers' span (first to last) or the table's start up to its last constant
+/// buffer would take. Shown on a line of its own beside the frame line.
+fn table_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_STATS").is_some_and(|v| v == "1"))
+}
+
+/// Tables made afresh, their slots, their constant buffers, the tables holding one, those
+/// tables' constant-buffer spans and their slots up to the last constant buffer.
+static TABLE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`TABLE_STATS`] since the last call, when [`table_stats`] is on.
+pub(crate) fn take_table_stats() -> Option<[u64; 6]> {
+    table_stats().then(|| TABLE_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed)))
+}
+
 impl TableGroup {
     fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
         let i = self
@@ -7344,6 +7362,8 @@ impl State {
                 host.make_listed_batch(recording, first, records, listed_out, &mut retired);
             }
             let mut cbv_batch = CbvBatch::new(last_scratch_raw, last_scratch_base);
+            let stats = table_stats();
+            let (mut cbv_first, mut cbv_last, mut cbvs) = (u32::MAX, 0u32, 0u64);
             // Monotonic cursors into sorted `group.by_descriptor` and `selected`.
             let mut desc_cur = 0usize;
             let mut sel_cur = 0usize;
@@ -7352,6 +7372,11 @@ impl State {
             for k in 0..n {
                 let index = first + k;
                 let words = records[k as usize];
+                if stats && matches!(crate::descriptor::view_from_words(words), Some(View::Constant(..))) {
+                    cbv_first = cbv_first.min(k);
+                    cbv_last = k;
+                    cbvs += 1;
+                }
                 while desc_cur < group.by_descriptor.len() && group.by_descriptor[desc_cur].0 < k {
                     desc_cur += 1;
                 }
@@ -7448,6 +7473,16 @@ impl State {
                 }
             }
             cbv_batch.flush(host, &mut retired);
+            if stats {
+                TABLE_STATS[0].fetch_add(1, Ordering::Relaxed);
+                TABLE_STATS[1].fetch_add(u64::from(n), Ordering::Relaxed);
+                TABLE_STATS[2].fetch_add(cbvs, Ordering::Relaxed);
+                if cbvs > 0 {
+                    TABLE_STATS[3].fetch_add(1, Ordering::Relaxed);
+                    TABLE_STATS[4].fetch_add(u64::from(cbv_last - cbv_first + 1), Ordering::Relaxed);
+                    TABLE_STATS[5].fetch_add(u64::from(cbv_last + 1), Ordering::Relaxed);
+                }
+            }
             (last_scratch_raw, last_scratch_base) = cbv_batch.scratch_base();
             if !retired.is_empty() {
                 crate::host::retire_resources(retired);

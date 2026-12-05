@@ -17420,6 +17420,18 @@ impl Meter {
                                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
                             );
+                            if let Some(t) = crate::draw::take_table_stats() {
+                                let f = |i: usize| t[i] as f64 / frames;
+                                tracing::info!(
+                                    "tables made afresh per frame (VICTORY_TABLE_STATS): {:.0} tables, {:.0} slots; {:.0} of them hold {:.0} constant buffers, whose spans take {:.0} slots ({:.0} from each table's start to its last)",
+                                    f(0),
+                                    f(1),
+                                    f(3),
+                                    f(2),
+                                    f(4),
+                                    f(5)
+                                );
+                            }
                             #[cfg(feature = "diagnostics")]
                             {
                                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
