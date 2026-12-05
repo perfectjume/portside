@@ -2520,7 +2520,9 @@ impl State {
         // the air, then the long tables' kept slots. (Waiting for lists
         // submitted meanwhile, up to 4 ms, never found room: the slots were
         // held by lists the title had not submitted yet, steer-22.)
-        let Some((first, got)) = take()
+        let at_once = take();
+        let waited = at_once.is_none();
+        let Some((first, got)) = at_once
             .or_else(|| {
                 (crate::host::reclaim_tables() && crate::host::release_landed_tables()).then(take).flatten()
             })
@@ -2550,6 +2552,7 @@ impl State {
             })
             .or_else(&last)
         else {
+            crate::descriptor::host::note_table_not_made(n, host.dynamic_free());
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -2560,6 +2563,9 @@ impl State {
             }
             return None;
         };
+        if waited {
+            crate::descriptor::host::note_table_waited();
+        }
         self.dynamic.push((heap_ptr, host_id, first, got));
         if got > n {
             self.dynamic_slab = (heap_ptr, host_id, first + n, got - n);

@@ -181,10 +181,20 @@ impl Made {
     }
 }
 
-/// Dynamic tables not made for want of free slots since the start, and their
-/// slots: each one's draw or dispatch is left out of its frame (a canopy
-/// gone for a frame was one). Counted in every build; the frame line shows it.
-pub(crate) static TABLES_NOT_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Dynamic tables not made for want of free slots after every wait (each
+/// one's draw or dispatch is left out of its frame: a canopy gone for a frame
+/// was one), their slots, and tables made only after waiting for the card,
+/// since the start. Counted in every build; the frame line shows them. (A
+/// refused ask of the pool alone says little: a list asks for a 128-slot slab
+/// first and may get its table's own few slots right after.)
+pub(crate) static TABLES_NOT_MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A table that was made only after waiting for the card: counted, and the
+/// pool counts as low for [`take_room_low_percent`].
+pub(crate) fn note_table_waited() {
+    ROOM_LOW.store(0, Ordering::Relaxed);
+    TABLES_NOT_MADE[2].fetch_add(1, Ordering::Relaxed);
+}
 
 /// The fewest free slots a dynamic pool had left after a take since
 /// [`take_room_low_percent`] last looked (0 after a table not made), and the
@@ -205,7 +215,7 @@ pub(crate) fn take_room_low_percent() -> u64 {
 
 /// Counts a table not made and, at most every 200 ms, says so with the time,
 /// so a frame that lost a draw can be matched with recorded frames.
-fn note_table_not_made(n: u32, free: u32) {
+pub(crate) fn note_table_not_made(n: u32, free: u32) {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LOGGED_MS: AtomicU64 = AtomicU64::new(0);
     static LOGGED_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -219,7 +229,7 @@ fn note_table_not_made(n: u32, free: u32) {
     {
         let before = LOGGED_COUNT.swap(all, Ordering::Relaxed);
         tracing::info!(
-            "dynamic tables not made (no free slots): {} since the last such line, {all} since the start; this one {n} slots, {free} free",
+            "dynamic tables not made (no free slots, after waiting): {} since the last such line, {all} since the start; this one {n} slots, {free} free",
             all - before
         );
     }
@@ -3576,7 +3586,6 @@ impl HostHeap {
         let Some((first_rel, got)) = self.pool.alloc_rel(n, want, return_same, big) else {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
-            note_table_not_made(n, self.pool.free.load(Ordering::Relaxed));
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -3626,8 +3635,7 @@ impl HostHeap {
         Some(self.count + first)
     }
 
-    /// Free dynamic slots (diagnostics).
-    #[cfg(feature = "diagnostics")]
+    /// Free dynamic slots.
     pub(crate) fn dynamic_free(&self) -> u32 {
         self.pool.free.load(Ordering::Relaxed)
     }

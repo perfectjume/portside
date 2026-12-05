@@ -17405,7 +17405,7 @@ impl Meter {
                                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
                                 refused = format!(
-                                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass; dynamic tables not made since the start: {} ({} slots)",
+                                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass; dynamic tables not made since the start: {} ({} slots), made only after waiting for the card: {}",
                                     crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
                                     crate::shadow::OWN_MADE.load(Ordering::Relaxed),
                                     crate::resource::TWINS[0].load(Ordering::Relaxed),
@@ -17413,7 +17413,8 @@ impl Meter {
                                     crate::resource::PLANES[1].load(Ordering::Relaxed),
                                     crate::resource::PLANES[2].load(Ordering::Relaxed),
                                     crate::descriptor::host::TABLES_NOT_MADE[0].load(Ordering::Relaxed),
-                                    crate::descriptor::host::TABLES_NOT_MADE[1].load(Ordering::Relaxed)
+                                    crate::descriptor::host::TABLES_NOT_MADE[1].load(Ordering::Relaxed),
+                                    crate::descriptor::host::TABLES_NOT_MADE[2].load(Ordering::Relaxed)
                                 ),
                                 making = crate::pipeline::making(),
                                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
