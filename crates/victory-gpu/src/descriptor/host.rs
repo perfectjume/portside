@@ -181,6 +181,32 @@ impl Made {
     }
 }
 
+/// Dynamic tables not made for want of free slots since the start, and their
+/// slots: each one's draw or dispatch is left out of its frame (a canopy
+/// gone for a frame was one). Counted in every build; the frame line shows it.
+pub(crate) static TABLES_NOT_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts a table not made and, at most every 200 ms, says so with the time,
+/// so a frame that lost a draw can be matched with recorded frames.
+fn note_table_not_made(n: u32, free: u32) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LOGGED_MS: AtomicU64 = AtomicU64::new(0);
+    static LOGGED_COUNT: AtomicU64 = AtomicU64::new(0);
+    let all = TABLES_NOT_MADE[0].fetch_add(1, Ordering::Relaxed) + 1;
+    TABLES_NOT_MADE[1].fetch_add(u64::from(n), Ordering::Relaxed);
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = LOGGED_MS.load(Ordering::Relaxed);
+    if (last == 0 || now >= last + 200)
+        && LOGGED_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        let before = LOGGED_COUNT.swap(all, Ordering::Relaxed);
+        tracing::info!(
+            "dynamic tables not made (no free slots): {} since the last such line, {all} since the start; this one {n} slots, {free} free",
+            all - before
+        );
+    }
+}
+
 /// Rounds of [`Made::lock_all`] before it waits for the locks in order.
 const BACKOFF_ROUNDS: usize = 16;
 
@@ -3530,6 +3556,7 @@ impl HostHeap {
         let Some((first_rel, got)) = self.pool.alloc_rel(n, want, return_same, big) else {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            note_table_not_made(n, self.pool.free.load(Ordering::Relaxed));
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
