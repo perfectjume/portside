@@ -2214,10 +2214,12 @@ pub(super) fn present(
 /// `VICTORY_ROOM_WAIT=<percent>` (test switch; unset or 0: off): a present of the title waits
 /// (as `VICTORY_PRESENT_GPU_LAG` = [`room_wait_lag`]) when the dynamic descriptor pool had fewer
 /// than that percent of its slots free at some time since the present before, or a table was
-/// not made. Without the line sync the title records up to ~2 frames ahead of the card, and
-/// those lists hold their tables' slots until they have run: by the big tree beside the deck the
-/// pool ran out and the tree's leaves were left out of a frame (sync off ~14 times in 73,000
-/// frames, on once in 65,000: jlong, 5 Dec). Waiting only then keeps the frame rate elsewhere.
+/// not made or made only after waiting. The title's present returns with 2 presents still to
+/// run on the card (with or without the line sync, `VICTORY_LAG_HIST`), and those lists hold
+/// their tables' slots until they have run; by the big tree beside the deck its leaves were left
+/// out of single frames (jlong, 5 Dec: mid-shot 11 in 73,000 frames with the sync off, 5 in
+/// 97,000 with it on; more right after camera cuts) - whether for tables not made is what this
+/// switch tests. Waiting only then would keep the frame rate elsewhere.
 fn room_wait() -> Option<u64> {
     static P: OnceLock<Option<u64>> = OnceLock::new();
     *P.get_or_init(|| {
